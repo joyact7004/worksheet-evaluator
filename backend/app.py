@@ -1,0 +1,896 @@
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+import base64
+import binascii
+import hashlib
+import json
+import math
+import re
+import secrets
+import tempfile
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from .config import Settings
+from .db import Database
+from .models import (
+    ApproveRequest, BatchRequest, ClaimRequest, EvaluationRequest, FailureRequest,
+    KeyRequest, LeaseRequest, Login, OverrideRequest, ParsedKey, SubmissionRequest, GuestSubmission, IdentificationRequest,
+    ClassroomCreate, TeacherCreate, TeacherAssignments,
+    QuestionReviewRequest, ImprovementFeedbackRequest, GuidanceSnapshotRequest,
+)
+from .security import expiry, now, token_hash, verify_password, hash_password
+from .storage import LocalStorage, storage_for
+
+
+def new_id():
+    return uuid4().hex
+
+
+def get_or_404(row, detail="Resource not found"):
+    if row is None:
+        raise HTTPException(404, detail)
+    return dict(row)
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def create_app(settings=None):
+    settings = settings or Settings.from_environment()
+    database = Database(settings.database_url, settings.database_schema)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        database.initialize()
+        yield
+
+    app = FastAPI(title="ALC Worksheet Evaluator", version="0.1.0", lifespan=lifespan)
+    storage = storage_for(settings)
+    bearer = HTTPBearer(auto_error=False)
+    app.state.database = database
+    app.state.storage = storage
+    app.state.settings = settings
+
+    def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
+        if credentials is None:
+            raise HTTPException(401, "Authentication required", headers={"WWW-Authenticate": "Bearer"})
+        with database.connect() as conn:
+            row = conn.execute(
+                """SELECT u.id,u.center_id,u.name,u.email,u.role,c.timezone
+                   FROM sessions s JOIN users u ON u.id=s.user_id JOIN centers c ON c.id=u.center_id
+                   WHERE s.token_hash=? AND s.expires_at>? AND u.active=1""",
+                (token_hash(credentials.credentials), now()),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(401, "Invalid or expired session", headers={"WWW-Authenticate": "Bearer"})
+        return dict(row)
+
+    def role(required):
+        def check(user=Depends(current_user)):
+            if user["role"] != required:
+                raise HTTPException(403, f"{required} access required")
+            return user
+        return check
+
+    student = role("STUDENT")
+    admin = role("ADMIN")
+    teacher = role("TEACHER")
+
+    def upload_urls(conn, submission_id):
+        pages = conn.execute(
+            "SELECT page_number,object_key,content_type FROM submission_pages WHERE submission_id=? ORDER BY page_number",
+            (submission_id,),
+        ).fetchall()
+        return [{
+            "page_number": row["page_number"],
+            "url": storage.upload_url(row["object_key"], row["content_type"]),
+            "headers": storage.upload_headers(row["content_type"]),
+        } for row in pages]
+
+    def download_urls(conn, submission_id):
+        return [{
+            "page_number": row["page_number"], "content_type": row["content_type"],
+            "url": storage.download_url(row["object_key"]),
+        } for row in conn.execute(
+            "SELECT page_number,object_key,content_type FROM submission_pages WHERE submission_id=? ORDER BY page_number",
+            (submission_id,),
+        ).fetchall()]
+
+    def batch_detail(conn, batch_id, user):
+        batch = get_or_404(conn.execute(
+            "SELECT * FROM batch_jobs WHERE id=? AND center_id=?", (batch_id, user["center_id"])
+        ).fetchone(), "Batch not found")
+        rows = conn.execute(
+            """SELECT i.submission_id,i.state,i.attempts,i.failure_code,i.error,
+                      s.worksheet_id,s.worksheet_title,s.subject,s.class_id,s.student_id,
+                      u.name AS student_name,c.name AS class_name,e.id AS evaluation_id,
+                      e.ai_score,e.max_score,e.approval_status
+               FROM batch_items i JOIN submissions s ON s.id=i.submission_id
+               JOIN users u ON u.id=s.student_id JOIN classes c ON c.id=s.class_id
+               LEFT JOIN evaluations e ON e.submission_id=s.id
+               WHERE i.batch_id=? ORDER BY i.submission_id""", (batch_id,),
+        ).fetchall()
+        items = [dict(row) for row in rows]
+        for item in items:
+            if item["state"] == "QUEUED":
+                item["pages"] = download_urls(conn, item["submission_id"])
+        return {"batch": batch, "items": items}
+
+    def item_for_admin(conn, batch_id, submission_id, user, lock=False):
+        sql = """SELECT i.*,s.worksheet_id,s.class_id FROM batch_items i
+                 JOIN batch_jobs b ON b.id=i.batch_id JOIN submissions s ON s.id=i.submission_id
+                 WHERE i.batch_id=? AND i.submission_id=? AND b.center_id=?"""
+        execute = conn.lock_row if lock else conn.execute
+        return get_or_404(execute(sql, (batch_id, submission_id, user["center_id"])).fetchone(), "Batch item not found")
+
+    def check_lease(item, lease_token):
+        if (item["state"] != "QUEUED" or not item["lease_token"]
+                or item["lease_token"] != lease_token or item["lease_expires_at"] <= now()):
+            raise HTTPException(409, "The evaluation lease is missing, expired or no longer active")
+
+    def finish_batch(conn, batch_id):
+        remaining = conn.execute(
+            "SELECT COUNT(*) AS count FROM batch_items WHERE batch_id=? AND state='QUEUED'", (batch_id,)
+        ).fetchone()["count"]
+        if remaining == 0:
+            conn.execute("UPDATE batch_jobs SET status='COMPLETED',completed_at=? WHERE id=? AND status='RUNNING'",
+                         (now(), batch_id))
+
+    def teacher_evaluation(conn, evaluation_id, user, lock=False):
+        sql = """SELECT e.*,s.class_id,s.student_id,s.worksheet_title,s.subject
+                 FROM evaluations e JOIN submissions s ON s.id=e.submission_id
+                 JOIN class_memberships m ON m.class_id=s.class_id
+                 WHERE e.id=? AND m.user_id=? AND s.center_id=?"""
+        execute = conn.lock_row if lock else conn.execute
+        return get_or_404(execute(sql, (evaluation_id, user["id"], user["center_id"])).fetchone(),
+                          "Evaluation not found")
+
+    def final_question_marks(conn, row, ai):
+        snapshot = conn.execute("""SELECT revision,marks_json FROM teacher_question_reviews
+            WHERE evaluation_id=? AND revision<=? ORDER BY revision DESC LIMIT 1""",
+            (row["id"], row["revision"])).fetchone()
+        # An older client may have changed only the overall total. Its question marks are unknown.
+        later_total_change = conn.execute("""SELECT revision FROM teacher_overrides
+            WHERE evaluation_id=? AND revision>? AND revision<=? AND previous_score<>new_score
+            LIMIT 1""", (row["id"], snapshot["revision"] if snapshot else -1, row["revision"])).fetchone()
+        if later_total_change:
+            return None
+        marks = (json.loads(snapshot["marks_json"]) if snapshot else
+                 {item["question_id"]: item["awarded_marks"] for item in ai["items"]})
+        return marks if math.isclose(math.fsum(marks.values()), row["final_score"], rel_tol=1e-7, abs_tol=1e-6) else None
+
+    def review_detail(conn, row):
+        result = dict(row)
+        result["ai_raw_json"] = json.loads(result["ai_raw_json"])
+        result["final_question_marks"] = final_question_marks(conn, row, result["ai_raw_json"])
+        key = json.loads(conn.execute("SELECT key_json FROM parsed_keys WHERE id=?",
+                                      (row["parsed_key_id"],)).fetchone()["key_json"])
+        result["question_types"] = {item["question_id"]: item["question_type"] for item in key["items"]}
+        result["question_review_history"] = [
+            {"revision": snap["revision"], "marks": json.loads(snap["marks_json"])} for snap in conn.execute(
+                "SELECT revision,marks_json FROM teacher_question_reviews WHERE evaluation_id=? AND revision<=? ORDER BY revision",
+                (row["id"], row["revision"])).fetchall()]
+        result["improvement_feedback"] = [dict(note) for note in conn.execute(
+            """SELECT f.*,u.name AS teacher_name FROM ai_improvement_feedback f JOIN users u ON u.id=f.teacher_id
+               WHERE f.evaluation_id=? ORDER BY f.created_at,f.id""", (row["id"],)).fetchall()]
+        context = conn.execute("""SELECT g.id AS snapshot_id,g.rules_hash,g.rules_json,v.grader_version
+            FROM evaluation_grading_guidance v JOIN batch_grading_guidance g ON g.id=v.snapshot_id
+            WHERE v.evaluation_id=?""", (row["id"],)).fetchone()
+        result["grading_guidance"] = ({"snapshot_id": context["snapshot_id"], "rules_hash": context["rules_hash"],
+                                       "grader_version": context["grader_version"], "rules": json.loads(context["rules_json"])}
+                                      if context else None)
+        result.pop("ai_hash", None)
+        return result
+
+    @app.get("/health")
+    def health():
+        with database.connect() as conn:
+            conn.execute("SELECT 1")
+        return {"status": "ok", "database": "postgresql" if database.postgres else "sqlite",
+                "storage": settings.storage_backend}
+
+    @app.get("/upload", response_class=HTMLResponse)
+    def upload_page():
+        return HTMLResponse((__import__("pathlib").Path(__file__).parent / "student_upload.html").read_text(encoding="utf-8"))
+
+    @app.get("/public/classes")
+    def public_classes(center_id: str):
+        with database.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT id,name FROM classes WHERE center_id=? ORDER BY name", (center_id,)
+            ).fetchall()]
+
+    @app.post("/public/submissions", status_code=201)
+    def guest_submission(body: GuestSubmission):
+        from .security import hash_password
+        import httpx
+        name = " ".join(body.student_name.split())
+        if not name:
+            raise HTTPException(422, "Enter the student's name")
+        with database.connect() as conn:
+            classroom = get_or_404(conn.execute(
+                """SELECT c.id,c.center_id,c.name,cent.timezone FROM classes c
+                   JOIN centers cent ON cent.id=c.center_id WHERE c.id=? AND c.center_id=?""",
+                (body.class_id, body.center_id),
+            ).fetchone(), "Class and section not found")
+        pages = []
+        for page in body.pages:
+            try:
+                data = base64.b64decode(page.data, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise HTTPException(422, "Invalid image data") from exc
+            if not 0 < len(data) <= settings.max_upload_bytes:
+                raise HTTPException(413, "Image is empty or exceeds the upload limit")
+            pages.append(data)
+        sid, uid, timestamp = new_id(), new_id(), now()
+        extensions = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+        objects = []
+        for n, (page, data) in enumerate(zip(body.pages, pages), 1):
+            key = "/".join(filter(None, (settings.object_prefix, "submissions", body.center_id, sid,
+                                          f"page-{n}.{extensions[page.content_type]}")))
+            try:
+                response = httpx.put(storage.upload_url(key, page.content_type),
+                                     headers=storage.upload_headers(page.content_type), content=data, timeout=60)
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise HTTPException(502, "Image upload failed. Please retry.") from exc
+            objects.append((n, key, page.content_type, len(data)))
+        with database.connect(write=True) as conn:
+            conn.execute("""INSERT INTO users(id,center_id,email,name,password_hash,role,active)
+                            VALUES(?,?,?,?,?,'STUDENT',0)""",
+                         (uid, body.center_id, f"{uid}@guest.invalid", name, hash_password(secrets.token_urlsafe(24))))
+            conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (body.class_id, uid))
+            conn.execute("""INSERT INTO submissions(id,center_id,student_id,class_id,worksheet_id,subject,worksheet_title,
+                            submission_date,created_at,updated_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,'PENDING')""",
+                         (sid, body.center_id, uid, body.class_id, "UNIDENTIFIED", "",
+                          "Awaiting worksheet identification", datetime.now(ZoneInfo(classroom["timezone"])).date().isoformat(),
+                          timestamp, timestamp))
+            for n, key, content_type, size in objects:
+                conn.execute("""INSERT INTO submission_pages(submission_id,page_number,object_key,content_type,byte_size)
+                                VALUES(?,?,?,?,?)""", (sid, n, key, content_type, size))
+        return {"submission_id": sid, "status": "PENDING"}
+
+    @app.put("/student/submissions/{submission_id}/pages/{page_number}")
+    async def upload_student_page(submission_id: str, page_number: int, request: Request, user=Depends(student)):
+        import httpx
+        with database.connect() as conn:
+            page = get_or_404(conn.execute(
+                """SELECT p.object_key,p.content_type FROM submission_pages p
+                   JOIN submissions s ON s.id=p.submission_id
+                   WHERE s.id=? AND s.student_id=? AND s.status='UPLOADING' AND p.page_number=?""",
+                (submission_id, user["id"], page_number),
+            ).fetchone(), "Upload page not found")
+        content = bytearray()
+        async for chunk in request.stream():
+            content.extend(chunk)
+            if len(content) > settings.max_upload_bytes:
+                raise HTTPException(413, "Image exceeds upload limit")
+        if not content:
+            raise HTTPException(400, "Empty image")
+        headers = storage.upload_headers(page["content_type"])
+        if isinstance(storage, LocalStorage):
+            # Write through the same local storage path using the signed endpoint.
+            url = storage.upload_url(page["object_key"], page["content_type"])
+        else:
+            url = storage.upload_url(page["object_key"], page["content_type"])
+        async with httpx.AsyncClient(timeout=60) as client:
+            try:
+                response = await client.put(url, headers=headers, content=bytes(content))
+            except httpx.HTTPError as exc:
+                raise HTTPException(502, "Storage upload failed") from exc
+        if response.status_code not in (200, 201):
+            raise HTTPException(409 if response.status_code in (409, 412) else 502, "Storage upload failed")
+        return {"page_number": page_number, "uploaded": True}
+
+    @app.post("/auth/login")
+    def login(body: Login):
+        with database.connect(write=True) as conn:
+            user = conn.execute("SELECT * FROM users WHERE email=? AND active=1",
+                                (body.email.strip().lower(),)).fetchone()
+            if user is None or not verify_password(body.password, user["password_hash"]):
+                raise HTTPException(401, "Invalid email or password")
+            token = secrets.token_urlsafe(48)
+            expires = expiry(settings.session_ttl_hours * 3600)
+            conn.execute("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)",
+                         (token_hash(token), user["id"], expires))
+        return {"access_token": token, "token_type": "bearer", "expires_at": expires, "role": user["role"]}
+
+    @app.get("/auth/me")
+    def me(user=Depends(current_user)):
+        return user
+
+    @app.post("/auth/logout", status_code=204)
+    def logout(credentials: HTTPAuthorizationCredentials = Depends(bearer), user=Depends(current_user)):
+        with database.connect(write=True) as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash(credentials.credentials),))
+
+    @app.get("/classes")
+    def classes(user=Depends(current_user)):
+        with database.connect() as conn:
+            if user["role"] == "ADMIN":
+                rows = conn.execute("SELECT id,name FROM classes WHERE center_id=?", (user["center_id"],)).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT c.id,c.name FROM classes c JOIN class_memberships m ON m.class_id=c.id
+                       WHERE m.user_id=? AND c.center_id=?""", (user["id"], user["center_id"]),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def validate_class_ids(conn, ids, center_id):
+        for class_id in ids:
+            if conn.execute("SELECT id FROM classes WHERE id=? AND center_id=?", (class_id, center_id)).fetchone() is None:
+                raise HTTPException(422, "A selected class does not belong to your center")
+
+    @app.post("/admin/classes", status_code=201)
+    def create_class(body: ClassroomCreate, user=Depends(admin)):
+        name = body.class_name
+        if not name.lower().startswith("class "):
+            name = "Class " + name
+        name += " " + body.section
+        with database.connect(write=True) as conn:
+            conn.lock_row("SELECT id FROM centers WHERE id=?", (user["center_id"],)).fetchone()
+            if conn.execute("SELECT id FROM classes WHERE center_id=? AND LOWER(name)=LOWER(?)",
+                            (user["center_id"], name)).fetchone():
+                raise HTTPException(409, "This class and section already exist")
+            class_id = new_id()
+            conn.execute("INSERT INTO classes(id,center_id,name) VALUES(?,?,?)", (class_id, user["center_id"], name))
+        return {"id": class_id, "name": name}
+
+    @app.get("/admin/teachers")
+    def list_teachers(user=Depends(admin)):
+        with database.connect() as conn:
+            teachers = [dict(row) for row in conn.execute(
+                "SELECT id,name,email FROM users WHERE center_id=? AND role='TEACHER' AND active=1 ORDER BY name",
+                (user["center_id"],)).fetchall()]
+            assignments = conn.execute("""SELECT m.user_id,m.class_id FROM class_memberships m
+                JOIN users u ON u.id=m.user_id JOIN classes c ON c.id=m.class_id
+                WHERE u.center_id=? AND c.center_id=? AND u.role='TEACHER'""",
+                (user["center_id"], user["center_id"])).fetchall()
+        for item in teachers:
+            item["class_ids"] = [row["class_id"] for row in assignments if row["user_id"] == item["id"]]
+        return teachers
+
+    @app.post("/admin/teachers", status_code=201)
+    def create_teacher(body: TeacherCreate, user=Depends(admin)):
+        uid = new_id()
+        password_hash = hash_password(body.password)
+        with database.connect(write=True) as conn:
+            validate_class_ids(conn, body.class_ids, user["center_id"])
+            inserted = conn.execute("""INSERT INTO users(id,center_id,email,name,password_hash,role,active)
+                VALUES(?,?,?,?,?,'TEACHER',1) ON CONFLICT(email) DO NOTHING""",
+                (uid, user["center_id"], body.email, body.name, password_hash))
+            if inserted.rowcount != 1:
+                raise HTTPException(409, "An account with this email already exists")
+            for class_id in body.class_ids:
+                conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (class_id, uid))
+        return {"id": uid, "name": body.name, "email": body.email, "class_ids": body.class_ids}
+
+    @app.put("/admin/teachers/{teacher_id}/classes")
+    def assign_teacher(teacher_id: str, body: TeacherAssignments, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            get_or_404(conn.lock_row("SELECT id FROM users WHERE id=? AND center_id=? AND role='TEACHER' AND active=1",
+                                     (teacher_id, user["center_id"])).fetchone(), "Teacher not found")
+            validate_class_ids(conn, body.class_ids, user["center_id"])
+            conn.execute("DELETE FROM class_memberships WHERE user_id=?", (teacher_id,))
+            for class_id in body.class_ids:
+                conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (class_id, teacher_id))
+        return {"id": teacher_id, "class_ids": body.class_ids}
+
+    @app.put("/storage/{key:path}")
+    async def local_upload(key: str, request: Request, expires: int, content_type: str, signature: str):
+        if not isinstance(storage, LocalStorage):
+            raise HTTPException(404, "Use the signed object-storage URL")
+        storage.verify("PUT", key, expires, content_type, signature)
+        size = await storage.upload(key, request, content_type)
+        return {"byte_size": size}
+
+    @app.get("/storage/{key:path}")
+    def local_download(key: str, expires: int, content_type: str, signature: str):
+        if not isinstance(storage, LocalStorage):
+            raise HTTPException(404, "Use the signed object-storage URL")
+        storage.verify("GET", key, expires, content_type, signature)
+        path = storage.path(key)
+        if not path.is_file():
+            raise HTTPException(404, "Image not found")
+        return FileResponse(path)
+
+    @app.post("/student/submissions", status_code=201)
+    def reserve_submission(body: SubmissionRequest, user=Depends(student)):
+        sid = new_id()
+        timestamp = now()
+        selected_date = datetime.now(ZoneInfo(user["timezone"])).date().isoformat()
+        with database.connect(write=True) as conn:
+            membership = conn.execute(
+                """SELECT c.id FROM classes c JOIN class_memberships m ON m.class_id=c.id
+                   WHERE c.id=? AND c.center_id=? AND m.user_id=?""",
+                (body.class_id, user["center_id"], user["id"]),
+            ).fetchone()
+            if membership is None:
+                raise HTTPException(403, "Student is not assigned to this class")
+            conn.execute(
+                """INSERT INTO submissions(id,center_id,student_id,class_id,worksheet_id,subject,worksheet_title,
+                          submission_date,created_at,updated_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,'UPLOADING')""",
+                (sid, user["center_id"], user["id"], body.class_id, body.worksheet_id, body.subject,
+                 body.worksheet_title, selected_date, timestamp, timestamp),
+            )
+            extensions = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+            for number, page in enumerate(body.pages, 1):
+                prefix = "/".join(filter(None, (settings.object_prefix, "submissions", user["center_id"], sid)))
+                key = f"{prefix}/page-{number}.{extensions[page.content_type]}"
+                conn.execute("INSERT INTO submission_pages(submission_id,page_number,object_key,content_type) VALUES(?,?,?,?)",
+                             (sid, number, key, page.content_type))
+            urls = upload_urls(conn, sid)
+        return {"submission_id": sid, "status": "UPLOADING", "submission_date": selected_date, "pages": urls}
+
+    @app.post("/student/submissions/{submission_id}/upload-urls")
+    def refresh_upload_urls(submission_id: str, user=Depends(student)):
+        with database.connect() as conn:
+            row = get_or_404(conn.execute("SELECT status FROM submissions WHERE id=? AND student_id=?",
+                                           (submission_id, user["id"])).fetchone())
+            if row["status"] != "UPLOADING":
+                raise HTTPException(409, "Submission has already been finalized")
+            return {"submission_id": submission_id, "pages": upload_urls(conn, submission_id)}
+
+    @app.post("/student/submissions/{submission_id}/complete")
+    def complete_submission(submission_id: str, user=Depends(student)):
+        with database.connect(write=True) as conn:
+            row = get_or_404(conn.lock_row("SELECT * FROM submissions WHERE id=? AND student_id=?",
+                                           (submission_id, user["id"])).fetchone())
+            if row["status"] != "UPLOADING":
+                return {"submission_id": submission_id, "status": row["status"]}
+            pages = conn.execute("SELECT * FROM submission_pages WHERE submission_id=?", (submission_id,)).fetchall()
+            for page in pages:
+                try:
+                    size = storage.stat(page["object_key"])
+                except FileNotFoundError as exc:
+                    raise HTTPException(409, f"Page {page['page_number']} has not been uploaded") from exc
+                if not 0 < size <= settings.max_upload_bytes:
+                    raise HTTPException(409, f"Page {page['page_number']} has an invalid size")
+                conn.execute("UPDATE submission_pages SET byte_size=? WHERE submission_id=? AND page_number=?",
+                             (size, submission_id, page["page_number"]))
+            conn.execute("UPDATE submissions SET status='PENDING',updated_at=? WHERE id=?", (now(), submission_id))
+        return {"submission_id": submission_id, "status": "PENDING"}
+
+    @app.get("/student/submissions")
+    def student_submissions(user=Depends(student)):
+        with database.connect() as conn:
+            rows = conn.execute(
+                """SELECT s.id,s.worksheet_id,s.worksheet_title,s.subject,s.submission_date,s.status,
+                          e.approval_status
+                   FROM submissions s LEFT JOIN evaluations e ON e.submission_id=s.id
+                   WHERE s.student_id=? ORDER BY s.created_at DESC""", (user["id"],),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @app.get("/student/submissions/{submission_id}/report")
+    def student_report(submission_id: str, user=Depends(student)):
+        with database.connect() as conn:
+            row = get_or_404(conn.execute(
+                """SELECT e.id AS evaluation_id,e.id,e.revision,e.ai_raw_json,s.worksheet_title,s.subject,e.final_score,e.max_score,
+                          e.final_remarks,e.approved_at
+                   FROM evaluations e JOIN submissions s ON s.id=e.submission_id
+                   WHERE s.id=? AND s.student_id=? AND e.approval_status='APPROVED'""",
+                (submission_id, user["id"]),
+            ).fetchone(), "Approved report is not available")
+            ai = json.loads(row.pop("ai_raw_json"))
+            marks = final_question_marks(conn, row, ai)
+            row.pop("id")
+            row.pop("revision")
+            row["question_marks"] = ([{"question_id": item["question_id"], "final_marks": marks[item["question_id"]],
+                                       "max_marks": item["max_marks"]} for item in ai["items"]]
+                                     if marks is not None else None)
+        return row
+
+    @app.get("/admin/batch-preview")
+    def batch_preview(date: date, user=Depends(admin)):
+        with database.connect() as conn:
+            rows = conn.execute(
+                """SELECT worksheet_id,worksheet_title,COUNT(*) AS pending_count FROM submissions
+                   WHERE center_id=? AND submission_date=? AND status='PENDING'
+                   GROUP BY worksheet_id,worksheet_title ORDER BY worksheet_id""",
+                (user["center_id"], date.isoformat()),
+            ).fetchall()
+        return {"date": date, "pending_count": sum(row["pending_count"] for row in rows),
+                "unique_worksheets": len({row["worksheet_id"] for row in rows}),
+                "worksheets": [dict(row) for row in rows]}
+
+    @app.post("/admin/batches", status_code=201)
+    def start_batch(body: BatchRequest, user=Depends(admin)):
+        bid, timestamp = new_id(), now()
+        selected_date = body.date.isoformat()
+        with database.connect(write=True) as conn:
+            inserted = conn.execute(
+                """INSERT INTO batch_jobs(id,center_id,created_by,selected_date,idempotency_key,status,created_at)
+                   VALUES(?,?,?,?,?,'RUNNING',?) ON CONFLICT(center_id,idempotency_key) DO NOTHING""",
+                (bid, user["center_id"], user["id"], selected_date, body.idempotency_key, timestamp),
+            ).rowcount
+            if not inserted:
+                existing = conn.execute("SELECT id,selected_date FROM batch_jobs WHERE center_id=? AND idempotency_key=?",
+                                        (user["center_id"], body.idempotency_key)).fetchone()
+                if existing["selected_date"] != selected_date:
+                    raise HTTPException(409, "Idempotency key reused for another date")
+                return batch_detail(conn, existing["id"], user)
+            candidates = conn.execute(
+                "SELECT id FROM submissions WHERE center_id=? AND submission_date=? AND status='PENDING' ORDER BY id",
+                (user["center_id"], selected_date),
+            ).fetchall()
+            for candidate in candidates:
+                sid = candidate["id"]
+                if conn.execute("UPDATE submissions SET status='QUEUED',updated_at=? WHERE id=? AND status='PENDING'",
+                                (timestamp, sid)).rowcount:
+                    conn.execute("INSERT INTO batch_items(batch_id,submission_id,state) VALUES(?,?,'QUEUED')", (bid, sid))
+            finish_batch(conn, bid)
+            return batch_detail(conn, bid, user)
+
+    @app.get("/admin/batches/{batch_id}")
+    def get_batch(batch_id: str, user=Depends(admin)):
+        with database.connect() as conn:
+            return batch_detail(conn, batch_id, user)
+
+    @app.get("/admin/batches")
+    def list_batches(date: date | None = None, user=Depends(admin)):
+        sql = """SELECT b.id,b.selected_date,b.status,b.created_at,b.completed_at,
+                        COUNT(i.submission_id) AS total_count,
+                        SUM(CASE WHEN i.state='EVALUATED' THEN 1 ELSE 0 END) AS evaluated_count,
+                        SUM(CASE WHEN i.state='FAILED' THEN 1 ELSE 0 END) AS failed_count
+                 FROM batch_jobs b LEFT JOIN batch_items i ON i.batch_id=b.id WHERE b.center_id=?"""
+        params = [user["center_id"]]
+        if date is not None:
+            sql += " AND b.selected_date=?"
+            params.append(date.isoformat())
+        sql += " GROUP BY b.id,b.selected_date,b.status,b.created_at,b.completed_at ORDER BY b.created_at DESC"
+        with database.connect() as conn:
+            return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+    @app.post("/admin/submissions/{submission_id}/retry")
+    def retry_submission(submission_id: str, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            row = get_or_404(conn.lock_row("SELECT status FROM submissions WHERE id=? AND center_id=?",
+                                           (submission_id, user["center_id"])).fetchone())
+            if row["status"] == "PENDING":
+                return {"submission_id": submission_id, "status": "PENDING"}
+            if row["status"] != "FAILED":
+                raise HTTPException(409, "Only failed submissions can be returned to pending")
+            conn.execute("UPDATE submissions SET status='PENDING',failure_code=NULL,updated_at=? WHERE id=?",
+                         (now(), submission_id))
+        return {"submission_id": submission_id, "status": "PENDING"}
+
+    @app.get("/admin/parsed-keys")
+    def get_parsed_key(worksheet_id: str, pdf_sha256: str, parser_version: str, user=Depends(admin)):
+        with database.connect() as conn:
+            row = get_or_404(conn.execute(
+                """SELECT id,key_hash,key_json,max_score FROM parsed_keys
+                   WHERE worksheet_id=? AND pdf_sha256=? AND parser_version=?""",
+                (worksheet_id, pdf_sha256, parser_version),
+            ).fetchone(), "Parsed key not found")
+        return {"parsed_key_id": row["id"], "key_hash": row["key_hash"], "max_score": row["max_score"],
+                "key": json.loads(row["key_json"])}
+
+    @app.get("/admin/evaluations/{evaluation_id}")
+    def admin_evaluation(evaluation_id: str, user=Depends(admin)):
+        with database.connect() as conn:
+            row = get_or_404(conn.execute(
+                """SELECT e.*,s.class_id,s.student_id,s.subject,s.worksheet_title FROM evaluations e
+                   JOIN submissions s ON s.id=e.submission_id WHERE e.id=? AND s.center_id=?""",
+                (evaluation_id, user["center_id"]),
+            ).fetchone(), "Evaluation not found")
+            result = review_detail(conn, row)
+            result["pages"] = download_urls(conn, row["submission_id"])
+            result["overrides"] = [dict(event) for event in conn.execute(
+                "SELECT * FROM teacher_overrides WHERE evaluation_id=? ORDER BY revision", (evaluation_id,)
+            ).fetchall()]
+        return result
+
+    @app.post("/admin/batches/{batch_id}/items/{submission_id}/claim")
+    def claim(batch_id: str, submission_id: str, body: ClaimRequest, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            item = item_for_admin(conn, batch_id, submission_id, user, lock=True)
+            if item["state"] != "QUEUED":
+                raise HTTPException(409, "Batch item is already terminal")
+            if item["lease_token"] and item["lease_expires_at"] > now():
+                if item["lease_owner"] != body.worker_id:
+                    raise HTTPException(409, "Batch item is leased by another worker")
+                token = item["lease_token"]
+            else:
+                token = secrets.token_urlsafe(32)
+                conn.execute("""UPDATE batch_items SET lease_owner=?,lease_token=?,attempts=attempts+1
+                                WHERE batch_id=? AND submission_id=?""",
+                             (body.worker_id, token, batch_id, submission_id))
+            expires_at = expiry(settings.item_lease_seconds)
+            conn.execute("UPDATE batch_items SET lease_expires_at=? WHERE batch_id=? AND submission_id=?",
+                         (expires_at, batch_id, submission_id))
+            return {"lease_token": token, "expires_at": expires_at, "pages": download_urls(conn, submission_id)}
+
+    @app.post("/admin/batches/{batch_id}/items/{submission_id}/renew")
+    def renew(batch_id: str, submission_id: str, body: LeaseRequest, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            item = item_for_admin(conn, batch_id, submission_id, user, lock=True)
+            check_lease(item, body.lease_token)
+            expires_at = expiry(settings.item_lease_seconds)
+            conn.execute("UPDATE batch_items SET lease_expires_at=? WHERE batch_id=? AND submission_id=?",
+                         (expires_at, batch_id, submission_id))
+        return {"expires_at": expires_at}
+
+    @app.put("/admin/batches/{batch_id}/items/{submission_id}/identification")
+    def identify_submission(batch_id: str, submission_id: str, body: IdentificationRequest, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            item = item_for_admin(conn, batch_id, submission_id, user, lock=True)
+            check_lease(item, body.lease_token)
+            if item["worksheet_id"] not in ("UNIDENTIFIED", body.worksheet_id):
+                raise HTTPException(409, "Worksheet identification already set")
+            conn.execute("""UPDATE submissions SET worksheet_id=?,subject=?,worksheet_title=?,updated_at=? WHERE id=?""",
+                         (body.worksheet_id, body.subject, body.worksheet_title, now(), submission_id))
+        return {"submission_id": submission_id, "worksheet_id": body.worksheet_id}
+
+    @app.post("/admin/parsed-keys", status_code=201)
+    def put_key(body: KeyRequest, user=Depends(admin)):
+        key_value = body.key.model_dump()
+        key_hash = digest(key_value)
+        key_id = new_id()
+        with database.connect(write=True) as conn:
+            conn.execute(
+                """INSERT INTO parsed_keys(id,worksheet_id,pdf_sha256,parser_version,key_json,key_hash,max_score,created_at)
+                   VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(worksheet_id,pdf_sha256,parser_version) DO NOTHING""",
+                (key_id, body.worksheet_id, body.pdf_sha256, body.parser_version,
+                 canonical(key_value), key_hash, body.key.max_score, now()),
+            )
+            existing = conn.execute(
+                "SELECT id,key_hash,max_score FROM parsed_keys WHERE worksheet_id=? AND pdf_sha256=? AND parser_version=?",
+                (body.worksheet_id, body.pdf_sha256, body.parser_version),
+            ).fetchone()
+            if existing["key_hash"] != key_hash:
+                raise HTTPException(409, "A different rubric already exists for this key version")
+        return {"parsed_key_id": existing["id"], "key_hash": key_hash, "max_score": existing["max_score"]}
+
+    @app.post("/admin/batches/{batch_id}/grading-guidance")
+    def grading_guidance(batch_id: str, body: GuidanceSnapshotRequest, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            get_or_404(conn.lock_row("SELECT id FROM batch_jobs WHERE id=? AND center_id=?",
+                                     (batch_id, user["center_id"])).fetchone(), "Batch not found")
+            get_or_404(conn.execute("""SELECT k.id FROM parsed_keys k JOIN submissions s ON s.worksheet_id=k.worksheet_id
+                JOIN batch_items i ON i.submission_id=s.id WHERE i.batch_id=? AND s.class_id=? AND k.id=?
+                AND s.center_id=? LIMIT 1""", (batch_id, body.class_id, body.parsed_key_id, user["center_id"])).fetchone(),
+                "Key and class are not part of this batch")
+            existing = conn.execute("""SELECT * FROM batch_grading_guidance WHERE batch_id=? AND class_id=? AND parsed_key_id=?""",
+                                    (batch_id, body.class_id, body.parsed_key_id)).fetchone()
+            if existing:
+                return {"snapshot_id": existing["id"], "rules_hash": existing["rules_hash"],
+                        "rules": json.loads(existing["rules_json"])}
+            notes = conn.execute("""SELECT f.id,f.question_id,f.guidance FROM ai_improvement_feedback f
+                JOIN evaluations e ON e.id=f.evaluation_id JOIN submissions s ON s.id=e.submission_id
+                WHERE s.center_id=? AND s.class_id=? AND e.parsed_key_id=? AND e.approval_status='APPROVED'
+                AND f.source_revision<=e.revision AND NOT EXISTS (
+                    SELECT 1 FROM teacher_overrides o WHERE o.evaluation_id=e.id AND o.action='OVERRIDE'
+                    AND o.revision>f.source_revision)
+                ORDER BY f.created_at,f.id""", (user["center_id"], body.class_id, body.parsed_key_id)).fetchall()
+            rules, seen = [], set()
+            for note in notes:
+                identity = (note["question_id"], note["guidance"].strip().casefold())
+                if identity not in seen:
+                    rules.append(dict(note))
+                    seen.add(identity)
+            snapshot_id, rules_hash = new_id(), digest(rules)
+            conn.execute("""INSERT INTO batch_grading_guidance(id,batch_id,class_id,parsed_key_id,rules_json,rules_hash,created_at)
+                VALUES(?,?,?,?,?,?,?)""", (snapshot_id, batch_id, body.class_id, body.parsed_key_id,
+                                           canonical(rules), rules_hash, now()))
+            return {"snapshot_id": snapshot_id, "rules_hash": rules_hash, "rules": rules}
+
+    @app.put("/admin/batches/{batch_id}/items/{submission_id}/evaluation")
+    def commit_evaluation(batch_id: str, submission_id: str, body: EvaluationRequest, user=Depends(admin)):
+        evaluation = body.evaluation.model_dump()
+        evaluation_hash = digest(evaluation)
+        with database.connect(write=True) as conn:
+            item = item_for_admin(conn, batch_id, submission_id, user, lock=True)
+            existing = conn.execute("SELECT id,batch_id,parsed_key_id,ai_hash FROM evaluations WHERE submission_id=?",
+                                    (submission_id,)).fetchone()
+            if existing:
+                context = conn.execute("""SELECT v.snapshot_id,v.grader_version,g.rules_hash FROM evaluation_grading_guidance v
+                    JOIN batch_grading_guidance g ON g.id=v.snapshot_id WHERE v.evaluation_id=?""",
+                                       (existing["id"],)).fetchone()
+                same_context = ((context["snapshot_id"], context["rules_hash"], context["grader_version"])
+                                if context else (None, None, None)) == (
+                    body.guidance_snapshot_id, body.guidance_rules_hash, body.grader_version)
+                if (existing["batch_id"] == batch_id and existing["parsed_key_id"] == body.parsed_key_id
+                        and existing["ai_hash"] == evaluation_hash and same_context):
+                    return {"evaluation_id": existing["id"], "status": "EVALUATED"}
+                raise HTTPException(409, "An immutable AI evaluation already exists")
+            check_lease(item, body.lease_token)
+            key_row = get_or_404(conn.execute("SELECT * FROM parsed_keys WHERE id=? AND worksheet_id=?",
+                                             (body.parsed_key_id, item["worksheet_id"])).fetchone(), "Parsed key not found")
+            if body.guidance_snapshot_id:
+                get_or_404(conn.execute("""SELECT id FROM batch_grading_guidance WHERE id=? AND batch_id=? AND class_id=?
+                    AND parsed_key_id=? AND rules_hash=?""", (body.guidance_snapshot_id, batch_id, item["class_id"],
+                    body.parsed_key_id, body.guidance_rules_hash)).fetchone(),
+                    "Grading guidance snapshot does not match this evaluation")
+            try:
+                body.evaluation.validate_against(ParsedKey.model_validate_json(key_row["key_json"]))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            eid, timestamp = new_id(), now()
+            conn.execute(
+                """INSERT INTO evaluations(id,submission_id,batch_id,parsed_key_id,ai_score,max_score,ai_remarks,
+                          ai_raw_json,ai_hash,ai_needs_review,final_score,final_remarks,approval_status,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'PENDING_REVIEW',?,?)""",
+                (eid, submission_id, batch_id, body.parsed_key_id, body.evaluation.score, body.evaluation.max_score,
+                 body.evaluation.remarks, canonical(evaluation), evaluation_hash,
+                 int(body.evaluation.status == "needs_review"), body.evaluation.score, body.evaluation.remarks,
+                 timestamp, timestamp),
+            )
+            if body.guidance_snapshot_id:
+                conn.execute("INSERT INTO evaluation_grading_guidance(evaluation_id,snapshot_id,grader_version) VALUES(?,?,?)",
+                             (eid, body.guidance_snapshot_id, body.grader_version))
+            conn.execute("UPDATE batch_items SET state='EVALUATED',lease_token=NULL WHERE batch_id=? AND submission_id=?",
+                         (batch_id, submission_id))
+            conn.execute("UPDATE submissions SET status='EVALUATED',failure_code=NULL,updated_at=? WHERE id=?",
+                         (timestamp, submission_id))
+            finish_batch(conn, batch_id)
+        return {"evaluation_id": eid, "status": "EVALUATED", "approval_status": "PENDING_REVIEW"}
+
+    @app.post("/admin/batches/{batch_id}/items/{submission_id}/fail")
+    def fail_item(batch_id: str, submission_id: str, body: FailureRequest, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            item = item_for_admin(conn, batch_id, submission_id, user, lock=True)
+            if item["state"] == "FAILED" and item["failure_code"] == body.failure_code:
+                return {"status": "FAILED", "failure_code": body.failure_code}
+            check_lease(item, body.lease_token)
+            conn.execute("""UPDATE batch_items SET state='FAILED',failure_code=?,error=?,lease_token=NULL
+                            WHERE batch_id=? AND submission_id=?""",
+                         (body.failure_code, body.error, batch_id, submission_id))
+            conn.execute("UPDATE submissions SET status='FAILED',failure_code=?,updated_at=? WHERE id=?",
+                         (body.failure_code, now(), submission_id))
+            finish_batch(conn, batch_id)
+        return {"status": "FAILED", "failure_code": body.failure_code}
+
+    @app.get("/teacher/evaluations")
+    def teacher_list(class_id: str | None = None, user=Depends(teacher)):
+        sql = """SELECT e.id,e.submission_id,e.ai_score,e.final_score,e.max_score,e.ai_needs_review,
+                        e.approval_status,e.revision,s.worksheet_title,s.subject,s.class_id,u.name AS student_name
+                 FROM evaluations e JOIN submissions s ON s.id=e.submission_id
+                 JOIN class_memberships m ON m.class_id=s.class_id JOIN users u ON u.id=s.student_id
+                 WHERE m.user_id=? AND s.center_id=?"""
+        params = [user["id"], user["center_id"]]
+        if class_id is not None:
+            sql += " AND s.class_id=?"
+            params.append(class_id)
+        with database.connect() as conn:
+            return [dict(row) for row in conn.execute(sql + " ORDER BY e.created_at DESC", params).fetchall()]
+
+    @app.get("/teacher/evaluations/{evaluation_id}")
+    def teacher_detail(evaluation_id: str, user=Depends(teacher)):
+        with database.connect() as conn:
+            row = teacher_evaluation(conn, evaluation_id, user)
+            result = review_detail(conn, row)
+            result["pages"] = download_urls(conn, row["submission_id"])
+            result["overrides"] = [dict(event) for event in conn.execute(
+                "SELECT * FROM teacher_overrides WHERE evaluation_id=? ORDER BY revision", (evaluation_id,)
+            ).fetchall()]
+        return result
+
+    @app.put("/teacher/evaluations/{evaluation_id}/override")
+    def override(evaluation_id: str, body: OverrideRequest, user=Depends(teacher)):
+        with database.connect(write=True) as conn:
+            row = teacher_evaluation(conn, evaluation_id, user, lock=True)
+            if row["revision"] != body.revision:
+                raise HTTPException(409, "Evaluation changed; refresh before editing")
+            if body.final_score > row["max_score"]:
+                raise HTTPException(422, "Final score exceeds maximum")
+            revision, timestamp = body.revision + 1, now()
+            conn.execute("""UPDATE evaluations SET final_score=?,final_remarks=?,revision=?,updated_at=?,
+                            approval_status='PENDING_REVIEW',approved_at=NULL,approved_by=NULL WHERE id=?""",
+                         (body.final_score, body.final_remarks, revision, timestamp, evaluation_id))
+            conn.execute(
+                """INSERT INTO teacher_overrides(id,evaluation_id,teacher_id,revision,action,previous_score,new_score,
+                          previous_remarks,new_remarks,reason,created_at) VALUES(?,?,?,?,'OVERRIDE',?,?,?,?,?,?)""",
+                (new_id(), evaluation_id, user["id"], revision, row["final_score"], body.final_score,
+                 row["final_remarks"], body.final_remarks, body.reason, timestamp),
+            )
+        return {"evaluation_id": evaluation_id, "revision": revision, "approval_status": "PENDING_REVIEW"}
+
+    @app.put("/teacher/evaluations/{evaluation_id}/question-review")
+    def question_review(evaluation_id: str, body: QuestionReviewRequest, user=Depends(teacher)):
+        with database.connect(write=True) as conn:
+            row = teacher_evaluation(conn, evaluation_id, user, lock=True)
+            if row["revision"] != body.revision:
+                raise HTTPException(409, "Evaluation changed; refresh before editing")
+            ai = json.loads(row["ai_raw_json"])
+            items = {item["question_id"]: item for item in ai["items"]}
+            marks = {item.question_id: item.final_marks for item in body.marks}
+            if len(marks) != len(body.marks) or set(marks) != set(items):
+                raise HTTPException(422, "Supply one mark for every existing question")
+            key = json.loads(conn.execute("SELECT key_json FROM parsed_keys WHERE id=?",
+                                          (row["parsed_key_id"],)).fetchone()["key_json"])
+            true_false = {item["question_id"] for item in key["items"] if item["question_type"] == "true_false"}
+            for qid, mark in marks.items():
+                if mark > items[qid]["max_marks"]:
+                    raise HTTPException(422, f"Question {qid}: marks exceed maximum")
+                if qid in true_false and mark not in (0, 1):
+                    raise HTTPException(422, f"Question {qid}: True/False marks must be 0 or 1")
+            reason = body.reason.strip()
+            if not reason:
+                raise HTTPException(422, "Enter a reason for changes")
+            score = math.fsum(marks.values())
+            if math.isclose(score, row["max_score"], rel_tol=1e-7, abs_tol=1e-6):
+                score = row["max_score"]
+            if score > row["max_score"]:
+                raise HTTPException(422, "Final score exceeds maximum")
+            revision, timestamp = body.revision + 1, now()
+            conn.execute("""UPDATE evaluations SET final_score=?,final_remarks=?,revision=?,updated_at=?,
+                            approval_status='PENDING_REVIEW',approved_at=NULL,approved_by=NULL WHERE id=?""",
+                         (score, body.final_remarks, revision, timestamp, evaluation_id))
+            conn.execute("""INSERT INTO teacher_overrides(id,evaluation_id,teacher_id,revision,action,previous_score,new_score,
+                          previous_remarks,new_remarks,reason,created_at) VALUES(?,?,?,?,'OVERRIDE',?,?,?,?,?,?)""",
+                         (new_id(), evaluation_id, user["id"], revision, row["final_score"], score,
+                          row["final_remarks"], body.final_remarks, reason, timestamp))
+            conn.execute("INSERT INTO teacher_question_reviews(evaluation_id,revision,marks_json) VALUES(?,?,?)",
+                         (evaluation_id, revision, canonical(marks)))
+        return {"evaluation_id": evaluation_id, "revision": revision, "final_score": score,
+                "approval_status": "PENDING_REVIEW"}
+
+    @app.post("/teacher/evaluations/{evaluation_id}/improvement-feedback", status_code=201)
+    def improvement_feedback(evaluation_id: str, body: ImprovementFeedbackRequest, user=Depends(teacher)):
+        with database.connect(write=True) as conn:
+            row = teacher_evaluation(conn, evaluation_id, user, lock=True)
+            if row["revision"] != body.revision:
+                raise HTTPException(409, "Evaluation changed; refresh before saving guidance")
+            ai = json.loads(row["ai_raw_json"])
+            ai_marks, final_marks = None, None
+            if body.question_id is not None:
+                item = next((item for item in ai["items"] if item["question_id"] == body.question_id), None)
+                if item is None:
+                    raise HTTPException(422, "Question does not belong to this evaluation")
+                ai_marks = item["awarded_marks"]
+                marks = final_question_marks(conn, row, ai)
+                if marks is not None:
+                    final_marks = marks[body.question_id]
+            # Identical submissions within a revision are safe to retry.
+            existing = conn.execute("""SELECT id,question_id FROM ai_improvement_feedback WHERE evaluation_id=?
+                AND teacher_id=? AND source_revision=? AND guidance=?""",
+                (evaluation_id, user["id"], body.revision, body.guidance)).fetchall()
+            for note in existing:
+                if note["question_id"] == body.question_id:
+                    return {"id": note["id"], "status": "CAPTURED"}
+            feedback_id = new_id()
+            conn.execute("""INSERT INTO ai_improvement_feedback(id,evaluation_id,teacher_id,source_revision,
+                question_id,guidance,ai_marks,final_marks,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (feedback_id, evaluation_id, user["id"], body.revision, body.question_id,
+                 body.guidance, ai_marks, final_marks, now()))
+        return {"id": feedback_id, "status": "CAPTURED"}
+
+    @app.post("/teacher/evaluations/{evaluation_id}/approve")
+    def approve(evaluation_id: str, body: ApproveRequest, user=Depends(teacher)):
+        with database.connect(write=True) as conn:
+            row = teacher_evaluation(conn, evaluation_id, user, lock=True)
+            if row["approval_status"] == "APPROVED" and row["revision"] == body.revision:
+                return {"evaluation_id": evaluation_id, "revision": body.revision, "approval_status": "APPROVED"}
+            if row["revision"] != body.revision:
+                raise HTTPException(409, "Evaluation changed; refresh before approval")
+            if row["ai_needs_review"] and not body.review_confirmed:
+                raise HTTPException(422, "Confirm that all flagged answers have been reviewed")
+            revision, timestamp = body.revision + 1, now()
+            conn.execute("""UPDATE evaluations SET approval_status='APPROVED',approved_by=?,approved_at=?,
+                            revision=?,updated_at=? WHERE id=?""",
+                         (user["id"], timestamp, revision, timestamp, evaluation_id))
+            conn.execute(
+                """INSERT INTO teacher_overrides(id,evaluation_id,teacher_id,revision,action,previous_score,new_score,
+                          previous_remarks,new_remarks,reason,created_at) VALUES(?,?,?,?,'APPROVE',?,?,?,?,?,?)""",
+                (new_id(), evaluation_id, user["id"], revision, row["final_score"], row["final_score"],
+                 row["final_remarks"], row["final_remarks"], "Teacher approved publication", timestamp),
+            )
+        return {"evaluation_id": evaluation_id, "revision": revision, "approval_status": "APPROVED"}
+
+    return app
+
+
+app = create_app()

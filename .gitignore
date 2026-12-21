@@ -1,0 +1,15 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+tmp/
+output/
+backend-data/
+answer_keys/
+sample_batch.json
+secrets/
+.env.*
+!.env.example
+*service-account*.json
+*firebase-adminsdk*.json
+*.pem

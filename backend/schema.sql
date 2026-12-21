@@ -1,0 +1,156 @@
+CREATE TABLE IF NOT EXISTS centers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    timezone TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    center_id TEXT NOT NULL REFERENCES centers(id),
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('ADMIN', 'TEACHER', 'STUDENT')),
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS classes (
+    id TEXT PRIMARY KEY,
+    center_id TEXT NOT NULL REFERENCES centers(id),
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS class_memberships (
+    class_id TEXT NOT NULL REFERENCES classes(id),
+    user_id TEXT NOT NULL REFERENCES users(id),
+    PRIMARY KEY (class_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS submissions (
+    id TEXT PRIMARY KEY,
+    center_id TEXT NOT NULL REFERENCES centers(id),
+    student_id TEXT NOT NULL REFERENCES users(id),
+    class_id TEXT NOT NULL REFERENCES classes(id),
+    worksheet_id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    worksheet_title TEXT NOT NULL,
+    submission_date TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('UPLOADING', 'PENDING', 'QUEUED', 'EVALUATED', 'FAILED')),
+    failure_code TEXT
+);
+CREATE INDEX IF NOT EXISTS submissions_batch_idx ON submissions(center_id, submission_date, status);
+CREATE TABLE IF NOT EXISTS submission_pages (
+    submission_id TEXT NOT NULL REFERENCES submissions(id),
+    page_number INTEGER NOT NULL CHECK (page_number > 0),
+    object_key TEXT NOT NULL UNIQUE,
+    content_type TEXT NOT NULL,
+    byte_size INTEGER,
+    PRIMARY KEY (submission_id, page_number)
+);
+CREATE TABLE IF NOT EXISTS batch_jobs (
+    id TEXT PRIMARY KEY,
+    center_id TEXT NOT NULL REFERENCES centers(id),
+    created_by TEXT NOT NULL REFERENCES users(id),
+    selected_date TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('RUNNING', 'COMPLETED')),
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE (center_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS batch_items (
+    batch_id TEXT NOT NULL REFERENCES batch_jobs(id),
+    submission_id TEXT NOT NULL REFERENCES submissions(id),
+    state TEXT NOT NULL CHECK (state IN ('QUEUED', 'EVALUATED', 'FAILED')),
+    lease_owner TEXT,
+    lease_token TEXT,
+    lease_expires_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    failure_code TEXT,
+    error TEXT,
+    PRIMARY KEY (batch_id, submission_id)
+);
+CREATE TABLE IF NOT EXISTS parsed_keys (
+    id TEXT PRIMARY KEY,
+    worksheet_id TEXT NOT NULL,
+    pdf_sha256 TEXT NOT NULL,
+    parser_version TEXT NOT NULL,
+    key_json TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    max_score REAL NOT NULL CHECK (max_score > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE (worksheet_id, pdf_sha256, parser_version)
+);
+CREATE TABLE IF NOT EXISTS evaluations (
+    id TEXT PRIMARY KEY,
+    submission_id TEXT NOT NULL UNIQUE REFERENCES submissions(id),
+    batch_id TEXT NOT NULL REFERENCES batch_jobs(id),
+    parsed_key_id TEXT NOT NULL REFERENCES parsed_keys(id),
+    ai_score REAL NOT NULL,
+    max_score REAL NOT NULL CHECK (max_score > 0),
+    ai_remarks TEXT NOT NULL,
+    ai_raw_json TEXT NOT NULL,
+    ai_hash TEXT NOT NULL,
+    ai_needs_review INTEGER NOT NULL CHECK (ai_needs_review IN (0, 1)),
+    final_score REAL NOT NULL,
+    final_remarks TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    approval_status TEXT NOT NULL CHECK (approval_status IN ('PENDING_REVIEW', 'APPROVED')),
+    approved_by TEXT REFERENCES users(id),
+    approved_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (ai_score >= 0 AND ai_score <= max_score),
+    CHECK (final_score >= 0 AND final_score <= max_score)
+);
+CREATE TABLE IF NOT EXISTS teacher_overrides (
+    id TEXT PRIMARY KEY,
+    evaluation_id TEXT NOT NULL REFERENCES evaluations(id),
+    teacher_id TEXT NOT NULL REFERENCES users(id),
+    revision INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('OVERRIDE', 'APPROVE')),
+    previous_score REAL NOT NULL,
+    new_score REAL NOT NULL,
+    previous_remarks TEXT NOT NULL,
+    new_remarks TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (evaluation_id, revision)
+);
+CREATE TABLE IF NOT EXISTS teacher_question_reviews (
+    evaluation_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    marks_json TEXT NOT NULL,
+    PRIMARY KEY (evaluation_id, revision),
+    FOREIGN KEY (evaluation_id, revision) REFERENCES teacher_overrides(evaluation_id, revision)
+);
+CREATE TABLE IF NOT EXISTS ai_improvement_feedback (
+    id TEXT PRIMARY KEY,
+    evaluation_id TEXT NOT NULL REFERENCES evaluations(id),
+    teacher_id TEXT NOT NULL REFERENCES users(id),
+    source_revision INTEGER NOT NULL,
+    question_id TEXT,
+    guidance TEXT NOT NULL,
+    ai_marks REAL,
+    final_marks REAL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_feedback_evaluation_idx ON ai_improvement_feedback(evaluation_id);
+CREATE TABLE IF NOT EXISTS batch_grading_guidance (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES batch_jobs(id),
+    class_id TEXT NOT NULL REFERENCES classes(id),
+    parsed_key_id TEXT NOT NULL REFERENCES parsed_keys(id),
+    rules_json TEXT NOT NULL,
+    rules_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (batch_id, class_id, parsed_key_id)
+);
+CREATE TABLE IF NOT EXISTS evaluation_grading_guidance (
+    evaluation_id TEXT PRIMARY KEY REFERENCES evaluations(id),
+    snapshot_id TEXT NOT NULL REFERENCES batch_grading_guidance(id),
+    grader_version TEXT NOT NULL
+);

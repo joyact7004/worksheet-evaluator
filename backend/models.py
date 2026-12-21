@@ -1,0 +1,264 @@
+from datetime import date
+from typing import Literal
+import math
+import re
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class Login(StrictModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class ClassroomCreate(StrictModel):
+    class_name: str = Field(min_length=1, max_length=100)
+    section: str = Field(min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def clean(self):
+        self.class_name = " ".join(self.class_name.split())
+        self.section = " ".join(self.section.split())
+        if not self.class_name or not self.section:
+            raise ValueError("Class and section are required")
+        return self
+
+
+class TeacherCreate(StrictModel):
+    name: str = Field(min_length=1, max_length=150)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=12, max_length=1024)
+    class_ids: list[str] = Field(default_factory=list, max_length=500)
+
+    @model_validator(mode="after")
+    def clean(self):
+        self.name = " ".join(self.name.split())
+        self.email = self.email.strip().lower()
+        if not self.name or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", self.email):
+            raise ValueError("Enter a name and valid email address")
+        if len(set(self.class_ids)) != len(self.class_ids):
+            raise ValueError("Duplicate class assignments")
+        return self
+
+
+class TeacherAssignments(StrictModel):
+    class_ids: list[str] = Field(max_length=500)
+
+    @model_validator(mode="after")
+    def unique_classes(self):
+        if len(set(self.class_ids)) != len(self.class_ids):
+            raise ValueError("Duplicate class assignments")
+        return self
+
+
+class PageRequest(StrictModel):
+    content_type: Literal["image/jpeg", "image/png", "image/webp"]
+
+
+class SubmissionRequest(StrictModel):
+    class_id: str = Field(min_length=1, max_length=100)
+    worksheet_id: str = Field(min_length=1, max_length=200)
+    subject: str = Field(min_length=1, max_length=200)
+    worksheet_title: str = Field(min_length=1, max_length=300)
+    pages: list[PageRequest] = Field(min_length=1, max_length=10)
+
+
+class GuestPage(StrictModel):
+    content_type: Literal["image/jpeg", "image/png", "image/webp"]
+    data: str = Field(min_length=1, max_length=22000000)
+
+
+class GuestSubmission(StrictModel):
+    center_id: str = Field(min_length=1, max_length=100)
+    class_id: str = Field(min_length=1, max_length=100)
+    student_name: str = Field(min_length=1, max_length=150)
+    pages: list[GuestPage] = Field(min_length=1, max_length=2)
+
+
+class BatchRequest(StrictModel):
+    date: date
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class ClaimRequest(StrictModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+
+
+class LeaseRequest(StrictModel):
+    lease_token: str = Field(min_length=1, max_length=128)
+
+
+class IdentificationRequest(LeaseRequest):
+    worksheet_id: str = Field(min_length=1, max_length=200)
+    subject: str = Field(min_length=1, max_length=200)
+    worksheet_title: str = Field(min_length=1, max_length=300)
+
+
+class FailureRequest(LeaseRequest):
+    failure_code: str = Field(min_length=1, max_length=100)
+    error: str = Field(max_length=2000)
+
+
+class KeyItem(StrictModel):
+    question_id: str = Field(min_length=1)
+    question_summary: str
+    question_type: Literal["mcq", "fill_blank", "matching", "true_false", "diagram", "assertion_reason",
+                           "short_answer", "case_based", "long_answer", "other"]
+    max_marks: float = Field(gt=0)
+    expected_answer: str
+    scoring_guidance: str
+    source_page: int = Field(ge=1)
+    marks_source: Literal["specified", "provisional"]
+    review_required: bool
+    review_reason: str
+
+    @model_validator(mode="after")
+    def check_item(self):
+        if self.question_type == "true_false" and self.max_marks != 1:
+            raise ValueError("True/False items must be worth one mark")
+        if self.marks_source == "provisional" and not self.review_required:
+            raise ValueError("Provisional marks require review")
+        if self.review_required and not self.review_reason.strip():
+            raise ValueError("Review reason is required")
+        return self
+
+
+class ParsedKey(StrictModel):
+    worksheet_title: str
+    marking_basis: Literal["specified", "provisional"]
+    max_score: float = Field(gt=0)
+    marking_notes: str
+    items: list[KeyItem] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_totals(self):
+        if len({item.question_id for item in self.items}) != len(self.items):
+            raise ValueError("Question IDs must be unique")
+        if not math.isclose(sum(item.max_marks for item in self.items), self.max_score, abs_tol=1e-6):
+            raise ValueError("Key totals do not match item maxima")
+        expected = "provisional" if any(i.marks_source == "provisional" for i in self.items) else "specified"
+        if self.marking_basis != expected:
+            raise ValueError("Marking basis does not match items")
+        return self
+
+
+class KeyRequest(StrictModel):
+    worksheet_id: str = Field(min_length=1, max_length=200)
+    pdf_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    parser_version: str = Field(min_length=1, max_length=128)
+    key: ParsedKey
+
+
+class EvaluationItem(StrictModel):
+    question_id: str = Field(min_length=1)
+    max_marks: float = Field(gt=0)
+    awarded_marks: float = Field(ge=0)
+    student_answer: str
+    expected_answer: str
+    evidence: str
+    reason: str
+    review_required: bool
+    review_reason: str
+
+    @model_validator(mode="after")
+    def check_score(self):
+        if self.awarded_marks > self.max_marks:
+            raise ValueError("Awarded marks exceed maximum")
+        if self.review_required and not self.review_reason.strip():
+            raise ValueError("Review reason is required")
+        return self
+
+
+class Evaluation(StrictModel):
+    worksheet_title: str
+    status: Literal["evaluated", "needs_review"]
+    score: float = Field(ge=0)
+    max_score: float = Field(gt=0)
+    remarks: str
+    items: list[EvaluationItem] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_totals(self):
+        if len({item.question_id for item in self.items}) != len(self.items):
+            raise ValueError("Question IDs must be unique")
+        if not math.isclose(sum(item.awarded_marks for item in self.items), self.score, abs_tol=1e-6):
+            raise ValueError("Score does not match item marks")
+        if not math.isclose(sum(item.max_marks for item in self.items), self.max_score, abs_tol=1e-6):
+            raise ValueError("Maximum does not match item maxima")
+        expected = "needs_review" if any(item.review_required for item in self.items) else "evaluated"
+        if self.status != expected:
+            raise ValueError("Evaluation status does not match review flags")
+        return self
+
+    def validate_against(self, key: ParsedKey):
+        key_items = {item.question_id: item for item in key.items}
+        if set(key_items) != {item.question_id for item in self.items}:
+            raise ValueError("Question IDs differ from parsed key")
+        for item in self.items:
+            key_item = key_items[item.question_id]
+            if item.max_marks != key_item.max_marks:
+                raise ValueError(f"Maximum differs for {item.question_id}")
+            if key_item.question_type == "true_false" and item.awarded_marks not in (0, 1):
+                raise ValueError("True/False scores must be 0 or 1")
+            if key_item.review_required and not item.review_required:
+                raise ValueError(f"Key review flag missing for {item.question_id}")
+
+
+class EvaluationRequest(LeaseRequest):
+    parsed_key_id: str
+    evaluation: Evaluation
+    guidance_snapshot_id: str | None = None
+    guidance_rules_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    grader_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def check_guidance(self):
+        values = (self.guidance_snapshot_id, self.guidance_rules_hash, self.grader_version)
+        if any(value is not None for value in values) and not all(values):
+            raise ValueError("Supply the guidance snapshot, rules hash and grader version together")
+        return self
+
+
+class GuidanceSnapshotRequest(StrictModel):
+    class_id: str
+    parsed_key_id: str
+
+
+class OverrideRequest(StrictModel):
+    revision: int = Field(ge=0)
+    final_score: float = Field(ge=0)
+    final_remarks: str = Field(max_length=20000)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class QuestionMark(StrictModel):
+    question_id: str = Field(min_length=1)
+    final_marks: float = Field(ge=0)
+
+
+class QuestionReviewRequest(StrictModel):
+    revision: int = Field(ge=0)
+    marks: list[QuestionMark] = Field(min_length=1)
+    final_remarks: str = Field(max_length=20000)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class ImprovementFeedbackRequest(StrictModel):
+    revision: int = Field(ge=0)
+    question_id: str | None = Field(default=None, min_length=1)
+    guidance: str = Field(min_length=1, max_length=4000)
+
+    @model_validator(mode="after")
+    def clean_guidance(self):
+        self.guidance = self.guidance.strip()
+        if not self.guidance:
+            raise ValueError("Enter improvement guidance")
+        return self
+
+
+class ApproveRequest(StrictModel):
+    revision: int = Field(ge=0)
+    review_confirmed: bool

@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "class_label": {"type": "string"},
+    "subject": {"type": "string"},
+    "chapter": {"type": "string"},
+    "worksheet_number": {"type": "string"},
+    "worksheet_title": {"type": "string"},
+    "uncertainties": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["class_label", "subject", "chapter", "worksheet_number", "worksheet_title", "uncertainties"]
+}

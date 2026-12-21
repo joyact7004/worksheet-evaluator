@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "worksheet_title": {"type": "string"},
+    "marking_basis": {"type": "string", "enum": ["specified", "provisional"]},
+    "max_score": {"type": "number", "minimum": 0},
+    "marking_notes": {"type": "string"},
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "question_id": {"type": "string"},
+          "question_summary": {"type": "string"},
+          "question_type": {"type": "string", "enum": ["mcq", "fill_blank", "matching", "true_false", "diagram", "assertion_reason", "short_answer", "case_based", "long_answer", "other"]},
+          "max_marks": {"type": "number", "minimum": 0},
+          "expected_answer": {"type": "string"},
+          "scoring_guidance": {"type": "string"},
+          "source_page": {"type": "integer", "minimum": 1},
+          "marks_source": {"type": "string", "enum": ["specified", "provisional"]},
+          "review_required": {"type": "boolean"},
+          "review_reason": {"type": "string"}
+        },
+        "required": ["question_id", "question_summary", "question_type", "max_marks", "expected_answer", "scoring_guidance", "source_page", "marks_source", "review_required", "review_reason"]
+      }
+    }
+  },
+  "required": ["worksheet_title", "marking_basis", "max_score", "marking_notes", "items"]
+}
