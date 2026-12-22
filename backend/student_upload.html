@@ -28,53 +28,51 @@ dialog{width:min(94vw,650px);max-height:94dvh;border:1px solid var(--border);bor
 <body>
 <main class="shell">
 <header class="brandbar"><div class="brand"><span class="brand-mark" aria-hidden="true">A</span> ALC Learn</div><span class="brand-context">Worksheet submission</span></header>
-<ol class="steps" aria-label="Submission progress"><li id="step1" aria-current="step"><span class="step-number">1</span> Photos</li><li class="step-line" aria-hidden="true"></li><li id="step2"><span class="step-number">2</span> Details</li><li class="step-line" aria-hidden="true"></li><li id="step3"><span class="step-number">3</span> Done</li></ol>
+<ol class="steps" aria-label="Submission progress"><li id="step1" aria-current="step"><span class="step-number">1</span> Photos</li><li class="step-line" aria-hidden="true"></li><li id="step2"><span class="step-number">2</span> Done</li></ol>
 <article class="panel">
 <section id="capture" aria-labelledby="capture-title">
  <div class="heading"><h1 id="capture-title" tabindex="-1">Scan your worksheet</h1><p>Take a clear photo of each page of your completed work.</p></div>
  <input id="images" type="file" accept="image/*" capture="environment" hidden>
- <div id="capture-hero" class="capture-hero"><div class="scan-visual" aria-hidden="true"><div class="scan-frame"></div><div class="paper"></div><div class="scan-line"></div></div><h2>Ready to capture?</h2><p id="capture-help">Up to 2 worksheet pages</p><button id="scan" type="button" class="btn camera-btn"><span class="camera-icon" aria-hidden="true"></span><span id="scan-label">Scan page 1</span></button></div>
- <div class="tip"><span class="tip-mark" aria-hidden="true">i</span><p>Keep the entire page and its heading in the frame. Use good lighting.</p></div>
+ <div id="capture-hero" class="capture-hero"><div class="scan-visual" aria-hidden="true"><div class="scan-frame"></div><div class="paper"></div><div class="scan-line"></div></div><h2>Ready to capture?</h2><p id="capture-help">Scan all pages of your worksheet</p><button id="scan" type="button" class="btn camera-btn"><span class="camera-icon" aria-hidden="true"></span><span id="scan-label">Scan page 1</span></button></div>
+ <div class="tip"><span class="tip-mark" aria-hidden="true">i</span><p>Make sure your name, class and section are written on the worksheet and legible in the photo.</p></div>
  <div id="preview-area" hidden><div class="preview-header"><h2>Your photos</h2><span id="photo-count" class="count"></span></div><div id="preview" class="preview"></div></div>
- <div class="actions"><button id="next" type="button" class="btn primary" disabled>Continue <span class="arrow" aria-hidden="true">→</span></button></div>
-</section>
-<form id="details" hidden aria-labelledby="details-title">
- <div class="heading"><h1 id="details-title" tabindex="-1">Your details</h1><p>Help your teacher find your worksheet.</p></div>
- <div class="summary"><span class="summary-icon" aria-hidden="true">✓</span><div><strong id="photo-summary">Photos ready</strong><span>Check your name and class before sending.</span></div></div>
- <label class="field"><span>Student name</span><input id="name" maxlength="150" autocomplete="name" placeholder="Enter your full name" required></label>
- <label class="field"><span>Class and section</span><select id="class" required disabled><option value="">Loading classes…</option></select><small id="classes-help">Choose the class you attend.</small></label>
- <button id="retry-classes" type="button" class="btn secondary" hidden>Retry loading classes</button>
  <div id="progress-area" class="progress-area" hidden><div class="progress-top"><span id="progress-text">Preparing photos…</span><span id="progress-value"></span></div><div id="progress-track" class="progress-track" role="progressbar" aria-label="Worksheet upload" aria-valuemin="0" aria-valuemax="100"><div id="progress-fill" class="progress-fill indeterminate"></div></div></div>
- <div class="actions"><button id="submit" type="submit" class="btn primary" disabled>Upload worksheet <span class="arrow" aria-hidden="true">↑</span></button><button id="back" type="button" class="btn text-btn">← Back to photos</button></div>
-</form>
-<section id="success" class="success" hidden aria-labelledby="success-title"><div class="success-mark" aria-hidden="true">✓</div><h1 id="success-title" tabindex="-1">Worksheet submitted!</h1><p>Your teacher will review your work. You can close this page now.</p><div class="summary"><span class="summary-icon" aria-hidden="true">✓</span><div><strong id="success-name"></strong><span id="success-details"></span></div></div><button id="again" type="button" class="btn secondary">Scan another worksheet</button></section>
+ <div class="actions"><button id="submit" type="button" class="btn primary" disabled>Submit worksheet <span class="arrow" aria-hidden="true">↑</span></button></div>
+</section>
+<section id="success" class="success" hidden aria-labelledby="success-title"><div class="success-mark" aria-hidden="true">✓</div><h1 id="success-title" tabindex="-1">Worksheet submitted!</h1><p>Your teacher will review your work. You can close this page now.</p><div class="summary"><span class="summary-icon" aria-hidden="true">✓</span><div><strong id="success-details"></strong><span>Saved successfully</span></div></div><button id="again" type="button" class="btn secondary">Scan another worksheet</button></section>
 <p id="message" class="message" role="status" aria-live="polite"></p>
+<button id="retry-center" type="button" class="btn secondary" hidden>Retry connection</button>
 </article>
 </main>
 <dialog id="photo-dialog" aria-labelledby="photo-dialog-title"><h2 id="photo-dialog-title">Worksheet photo</h2><img id="large-preview" alt=""><button id="close-preview" type="button" class="btn secondary">Close preview</button></dialog>
 <script>
 const $ = id => document.getElementById(id);
-const center = new URLSearchParams(location.search).get('center');
-let photos = [], replaceIndex = null, classesReady = false, uploading = false;
+let center = new URLSearchParams(location.search).get('center');
+let photos = [], replaceIndex = null, centerReady = false, uploading = false;
 const message = (text, error = false) => { $('message').textContent = text; $('message').className = error ? 'message error' : 'message'; };
 function setStep(step) {
-  ['capture','details','success'].forEach((id,index) => $(id).hidden = index + 1 !== step);
-  for(let i=1;i<=3;i++) { const el=$('step'+i); el.classList.toggle('done',i<step); if(i===step) el.setAttribute('aria-current','step'); else el.removeAttribute('aria-current'); }
-  const title=$(['capture-title','details-title','success-title'][step-1]); title.focus({preventScroll:true}); window.scrollTo({top:0,behavior:'instant'});
+  ['capture','success'].forEach((id,index) => $(id).hidden = index + 1 !== step);
+  for(let i=1;i<=2;i++) { const el=$('step'+i); el.classList.toggle('done',i<step); if(i===step) el.setAttribute('aria-current','step'); else el.removeAttribute('aria-current'); }
+  const title=$(['capture-title','success-title'][step-1]); title.focus({preventScroll:true}); window.scrollTo({top:0,behavior:'instant'});
 }
-function updateSubmit() { $('submit').disabled = uploading || !classesReady || !photos.length || !$('name').value.trim() || !$('class').value; }
+function updateSubmit() {
+  $('submit').disabled = uploading || !centerReady || !photos.length;
+  $('scan').disabled = uploading || !centerReady;
+  $('preview').querySelectorAll('button').forEach(button => button.disabled = uploading);
+}
 async function init() {
-  classesReady=false; $('class').disabled=true; $('retry-classes').hidden=true; $('classes-help').textContent='Loading available classes…'; updateSubmit();
-  if(!center){ $('classes-help').textContent='Scan the QR code provided by your center.'; message('Please scan the QR code provided by your center.',true); return; }
+  centerReady=false; $('retry-center').hidden=true; updateSubmit();
+  message('Connecting to your center…');
   try {
-    const response=await fetch('/public/classes?center_id='+encodeURIComponent(center));
-    if(!response.ok) throw Error('Could not load classes. Try again.');
-    const classes=await response.json();
-    if(!classes.length) throw Error('No classes are configured for this center.');
-    $('class').replaceChildren(new Option('Select class and section',''),...classes.map(c=>new Option(c.name,c.id)));
-    classesReady=true; $('class').disabled=false; $('classes-help').textContent='Choose the class you attend.';
-    message(''); updateSubmit();
-  } catch(error) { $('classes-help').textContent=error.message; $('retry-classes').hidden=false; message(error.message,true); }
+    const path=center?'/public/center?center_id='+encodeURIComponent(center):'/public/center';
+    const response=await fetch(path);
+    if(!response.ok) {
+      const error=await response.json().catch(()=>({}));
+      throw Error(typeof error.detail==='string'?error.detail:'Could not connect. Check your connection and try again.');
+    }
+    center=(await response.json()).center_id; centerReady=true;
+    message(''); renderPhotos();
+  } catch(error) { $('retry-center').hidden=false; message(error.message,true); }
 }
 function readFile(file) { return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=()=>reject(Error('Could not read a photo. Please retake it.'));reader.readAsDataURL(file);}); }
 function openCamera(index=null) { replaceIndex=index; $('images').click(); }
@@ -93,9 +91,9 @@ function renderPhotos() {
   });
   const count=photos.length;
   $('preview-area').hidden=!count; $('capture-hero').classList.toggle('compact',count>0);
-  $('photo-count').textContent=count+' of 2'; $('scan').disabled=count>=2||!center; $('scan-label').textContent=count===0?'Scan page 1':count===1?'Scan another page':'2 pages captured';
-  $('capture-help').textContent=count===2?'Both pages are ready.':count===1?'Add page 2 if your worksheet has one.':'Up to 2 worksheet pages';
-  $('next').disabled=!count || !center; $('photo-summary').textContent=count===1?'1 photo ready':count+' photos ready'; updateSubmit();
+  $('photo-count').textContent=count+(count===1?' page':' pages'); $('scan-label').textContent='Scan page '+(count+1);
+  $('capture-help').textContent=count?'Add another page or submit when finished.':'Scan all pages of your worksheet';
+  updateSubmit();
 }
 function setProgress(value,text) {
   $('progress-area').hidden=false; $('progress-text').textContent=text; $('progress-fill').classList.toggle('indeterminate',value===null);
@@ -120,25 +118,24 @@ $('close-preview').onclick=()=>$('photo-dialog').close();
 $('images').onchange=()=>{ const file=$('images').files[0]; $('images').value=''; if(!file) return;
   if(!['image/jpeg','image/png','image/webp'].includes(file.type)){message('Please capture a JPEG, PNG or WebP photo.',true);return;}
   const next={file,url:URL.createObjectURL(file)};
-  if(replaceIndex!==null&&photos[replaceIndex]){URL.revokeObjectURL(photos[replaceIndex].url);photos[replaceIndex]=next;}else if(photos.length<2){photos.push(next);}else{URL.revokeObjectURL(next.url);}
+  if(replaceIndex!==null&&photos[replaceIndex]){URL.revokeObjectURL(photos[replaceIndex].url);photos[replaceIndex]=next;}else{photos.push(next);}
   replaceIndex=null;message('');renderPhotos();
 };
-$('next').onclick=()=>{if(!photos.length||!center)return;setStep(2);message('');updateSubmit();};
-$('back').onclick=()=>{if(!uploading){setStep(1);message('');}};
-$('name').oninput=updateSubmit; $('class').onchange=updateSubmit; $('retry-classes').onclick=init;
-$('details').onsubmit=async event=>{
-  event.preventDefault(); if(uploading||!classesReady||!photos.length||!$('name').value.trim()||!$('class').value) return;
-  uploading=true;updateSubmit();$('back').disabled=true;$('name').disabled=true;$('class').disabled=true;message('');setProgress(null,'Preparing photos…');
+$('retry-center').onclick=init;
+$('submit').onclick=async()=>{
+  if(uploading||!centerReady||!photos.length) return;
+  uploading=true;updateSubmit();message('');setProgress(null,'Preparing photos…');
   try {
-    const name=$('name').value.trim(),classId=$('class').value,className=$('class').selectedOptions[0].text,count=photos.length;
-    const pages=await Promise.all(photos.map(async p=>({content_type:p.file.type,data:await readFile(p.file)})));
-    await upload({center_id:center,class_id:classId,student_name:name,pages});
-    setProgress(100,'Upload complete');$('success-name').textContent=name;$('success-details').textContent=className+' · '+count+(count===1?' page':' pages');
-    photos.forEach(p=>URL.revokeObjectURL(p.url));photos=[];renderPhotos();setStep(3);
+    const count=photos.length;
+    const pages=[];
+    for(const photo of photos) pages.push({content_type:photo.file.type,data:await readFile(photo.file)});
+    await upload({center_id:center,pages});
+    setProgress(100,'Upload complete');$('success-details').textContent=count+(count===1?' page submitted':' pages submitted');
+    photos.forEach(p=>URL.revokeObjectURL(p.url));photos=[];renderPhotos();setStep(2);
   } catch(error) { message(error.message,true); }
-  finally { uploading=false;$('name').disabled=false;$('class').disabled=!classesReady;$('back').disabled=false;$('progress-area').hidden=true;updateSubmit(); }
+  finally { uploading=false;$('progress-area').hidden=true;updateSubmit(); }
 };
-$('again').onclick=()=>{$('name').value='';$('class').value='';renderPhotos();setStep(1);message('');};
+$('again').onclick=()=>{renderPhotos();setStep(1);message('');};
 renderPhotos();init();
 </script>
 </body>

@@ -10,7 +10,10 @@ Demo buttons are available when `backend-data/test-accounts.json` exists. Real u
 - Place answer-key PDFs under `answer_keys/Class 6/Science/Chapter 10 - Living Creatures/Worksheet 2 - Animal Life Cycles.pdf`, using the same four-level structure for other worksheets. The runner discovers PDFs when a batch starts. Existing manually mapped worksheet IDs continue to work.
 - Start a batch. The app uses the existing local two-worker runner and server-side claims.
 - Monitor committed results, pause after active copies finish, resume the selected running batch, and inspect past evaluations.
-- Choose Student upload QR to display a code linking students to the upload page. Students select one or two photos, then enter their name and select their class and section. The manager's local runner reads the heading and matches it to a local answer-key PDF after the batch starts. If identification is unclear or multiple PDFs match, the copy is marked failed for Admin review.
+- Select a failed submission to see its recorded reason. Retrying returns it to its original submission date. Use the pending-date link to locate older copies and start their batch. Historical failures display the current retry state.
+- Open **Evaluation log** from the Admin dashboard for persistent local evaluation errors (`backend-data/evaluation.log`). Unexpected backend failures include a reference recorded in `backend-data/evaluation-api.log`.
+- Choose Student upload QR to display a code linking students to the upload page. Students scan all worksheet pages, preview them and submit. They should write their name, class and section clearly on the worksheet. The manager's local runner reads these fields and the worksheet heading, assigns the matching configured class, and locates the local answer-key PDF after the batch starts. If the worksheet key is ambiguous, the copy is marked failed for Admin review.
+- Open **Uploaded worksheets** for the selected date or select a copy in the batch and choose **Edit student details**. Inspect the original images and correct the name or class/section. Copies with an unidentified name or class remain available to the admin and become visible to the assigned teacher when both are resolved. Class corrections saved during grading are applied when the evaluation finishes or fails, preserving the grading context.
 
 ## Teacher
 

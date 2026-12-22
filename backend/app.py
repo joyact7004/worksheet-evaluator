@@ -15,7 +15,9 @@ from zoneinfo import ZoneInfo
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.responses import HTMLResponse
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg import OperationalError
 
 from .config import Settings
 from .db import Database
@@ -24,9 +26,13 @@ from .models import (
     KeyRequest, LeaseRequest, Login, OverrideRequest, ParsedKey, SubmissionRequest, GuestSubmission, IdentificationRequest,
     ClassroomCreate, TeacherCreate, TeacherAssignments,
     QuestionReviewRequest, ImprovementFeedbackRequest, GuidanceSnapshotRequest,
+    SubmissionIdentityUpdate,
 )
 from .security import expiry, now, token_hash, verify_password, hash_password
 from .storage import LocalStorage, storage_for
+from .api_diagnostics import record_api_failure
+from .report_data import report_questions
+from .submission_identity import UNKNOWN_NAME, UNKNOWN_CLASS, unassigned_class_id, match_class
 
 
 def new_id():
@@ -62,6 +68,23 @@ def create_app(settings=None):
     app.state.database = database
     app.state.storage = storage
     app.state.settings = settings
+
+    @app.exception_handler(OperationalError)
+    async def database_unavailable(request: Request, exc: OperationalError):
+        reference = new_id()[:12]
+        record_api_failure(request, exc, reference)
+        return JSONResponse(status_code=503, content={
+            "detail": f"Database connection unavailable. Please retry. Reference {reference}",
+            "error_reference": reference,
+        })
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(request: Request, exc: Exception):
+        reference = new_id()[:12]
+        record_api_failure(request, exc, reference)
+        return JSONResponse(status_code=500, content={
+            "detail": f"Backend error. Reference {reference}", "error_reference": reference,
+        })
 
     def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
         if credentials is None:
@@ -114,16 +137,20 @@ def create_app(settings=None):
         ).fetchone(), "Batch not found")
         rows = conn.execute(
             """SELECT i.submission_id,i.state,i.attempts,i.failure_code,i.error,
-                      s.worksheet_id,s.worksheet_title,s.subject,s.class_id,s.student_id,
+                      s.worksheet_id,s.worksheet_title,s.subject,s.class_id,s.student_id,s.status AS submission_status,
                       u.name AS student_name,c.name AS class_name,e.id AS evaluation_id,
-                      e.ai_score,e.max_score,e.approval_status
+                      CASE WHEN u.active=0 AND u.email=u.id || '@guest.invalid' THEN 1 ELSE 0 END AS guest,
+                      e.ai_score,e.max_score,e.approval_status,d.pending_class_id,pc.name AS pending_class_name
                FROM batch_items i JOIN submissions s ON s.id=i.submission_id
                JOIN users u ON u.id=s.student_id JOIN classes c ON c.id=s.class_id
                LEFT JOIN evaluations e ON e.submission_id=s.id
+               LEFT JOIN submission_identity d ON d.submission_id=s.id LEFT JOIN classes pc ON pc.id=d.pending_class_id
                WHERE i.batch_id=? ORDER BY i.submission_id""", (batch_id,),
         ).fetchall()
         items = [dict(row) for row in rows]
         for item in items:
+            item["identity_pending"] = bool(item["guest"] and (item["student_name"] == UNKNOWN_NAME
+                                       or item["class_id"] == unassigned_class_id(user["center_id"])))
             if item["state"] == "QUEUED":
                 item["pages"] = download_urls(conn, item["submission_id"])
         return {"batch": batch, "items": items}
@@ -149,12 +176,13 @@ def create_app(settings=None):
                          (now(), batch_id))
 
     def teacher_evaluation(conn, evaluation_id, user, lock=False):
-        sql = """SELECT e.*,s.class_id,s.student_id,s.worksheet_title,s.subject
+        sql = """SELECT e.*,s.class_id,s.student_id,s.worksheet_title,s.subject,u.name AS student_name
                  FROM evaluations e JOIN submissions s ON s.id=e.submission_id
+                 JOIN users u ON u.id=s.student_id
                  JOIN class_memberships m ON m.class_id=s.class_id
-                 WHERE e.id=? AND m.user_id=? AND s.center_id=?"""
+                 WHERE e.id=? AND m.user_id=? AND s.center_id=? AND (u.active<>0 OR u.name<>?)"""
         execute = conn.lock_row if lock else conn.execute
-        return get_or_404(execute(sql, (evaluation_id, user["id"], user["center_id"])).fetchone(),
+        return get_or_404(execute(sql, (evaluation_id, user["id"], user["center_id"], UNKNOWN_NAME)).fetchone(),
                           "Evaluation not found")
 
     def final_question_marks(conn, row, ai):
@@ -178,6 +206,7 @@ def create_app(settings=None):
         key = json.loads(conn.execute("SELECT key_json FROM parsed_keys WHERE id=?",
                                       (row["parsed_key_id"],)).fetchone()["key_json"])
         result["question_types"] = {item["question_id"]: item["question_type"] for item in key["items"]}
+        result["question_summaries"] = {item["question_id"]: item["question_summary"] for item in key["items"]}
         result["question_review_history"] = [
             {"revision": snap["revision"], "marks": json.loads(snap["marks_json"])} for snap in conn.execute(
                 "SELECT revision,marks_json FROM teacher_question_reviews WHERE evaluation_id=? AND revision<=? ORDER BY revision",
@@ -205,26 +234,40 @@ def create_app(settings=None):
     def upload_page():
         return HTMLResponse((__import__("pathlib").Path(__file__).parent / "student_upload.html").read_text(encoding="utf-8"))
 
-    @app.get("/public/classes")
-    def public_classes(center_id: str):
+    def upload_center(conn, center_id):
+        if not center_id:
+            centers = conn.execute("SELECT id,timezone FROM centers ORDER BY id LIMIT 2").fetchall()
+            if len(centers) != 1:
+                raise HTTPException(400, "Please scan the QR code provided by your center.")
+            return dict(centers[0])
+        return get_or_404(conn.execute("SELECT id,timezone FROM centers WHERE id=?", (center_id,)).fetchone(),
+                          "Center not found. Please scan your center's QR code.")
+
+    @app.get("/public/center")
+    def public_center(center_id: str | None = None):
         with database.connect() as conn:
+            return {"center_id": upload_center(conn, center_id)["id"]}
+
+    @app.get("/public/classes")
+    def public_classes(center_id: str | None = None):
+        with database.connect() as conn:
+            center_id = upload_center(conn, center_id)["id"]
             return [dict(row) for row in conn.execute(
-                "SELECT id,name FROM classes WHERE center_id=? ORDER BY name", (center_id,)
+                "SELECT id,name,center_id FROM classes WHERE center_id=? AND id<>? ORDER BY name",
+                (center_id, unassigned_class_id(center_id))
             ).fetchall()]
 
     @app.post("/public/submissions", status_code=201)
     def guest_submission(body: GuestSubmission):
         from .security import hash_password
         import httpx
-        name = " ".join(body.student_name.split())
-        if not name:
-            raise HTTPException(422, "Enter the student's name")
+        name = " ".join((body.student_name or "").split()) or UNKNOWN_NAME
         with database.connect() as conn:
-            classroom = get_or_404(conn.execute(
-                """SELECT c.id,c.center_id,c.name,cent.timezone FROM classes c
-                   JOIN centers cent ON cent.id=c.center_id WHERE c.id=? AND c.center_id=?""",
-                (body.class_id, body.center_id),
-            ).fetchone(), "Class and section not found")
+            center = upload_center(conn, body.center_id)
+            center_id = center["id"]
+            class_id = body.class_id or unassigned_class_id(center_id)
+            if body.class_id:
+                validate_class_ids(conn, [class_id], center_id)
         pages = []
         for page in body.pages:
             try:
@@ -238,7 +281,7 @@ def create_app(settings=None):
         extensions = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
         objects = []
         for n, (page, data) in enumerate(zip(body.pages, pages), 1):
-            key = "/".join(filter(None, (settings.object_prefix, "submissions", body.center_id, sid,
+            key = "/".join(filter(None, (settings.object_prefix, "submissions", center_id, sid,
                                           f"page-{n}.{extensions[page.content_type]}")))
             try:
                 response = httpx.put(storage.upload_url(key, page.content_type),
@@ -248,14 +291,18 @@ def create_app(settings=None):
                 raise HTTPException(502, "Image upload failed. Please retry.") from exc
             objects.append((n, key, page.content_type, len(data)))
         with database.connect(write=True) as conn:
+            if not body.class_id:
+                conn.execute("INSERT INTO classes(id,center_id,name) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
+                             (class_id, center_id, UNKNOWN_CLASS))
             conn.execute("""INSERT INTO users(id,center_id,email,name,password_hash,role,active)
                             VALUES(?,?,?,?,?,'STUDENT',0)""",
-                         (uid, body.center_id, f"{uid}@guest.invalid", name, hash_password(secrets.token_urlsafe(24))))
-            conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (body.class_id, uid))
+                         (uid, center_id, f"{uid}@guest.invalid", name, hash_password(secrets.token_urlsafe(24))))
+            if body.class_id:
+                conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (class_id, uid))
             conn.execute("""INSERT INTO submissions(id,center_id,student_id,class_id,worksheet_id,subject,worksheet_title,
                             submission_date,created_at,updated_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,'PENDING')""",
-                         (sid, body.center_id, uid, body.class_id, "UNIDENTIFIED", "",
-                          "Awaiting worksheet identification", datetime.now(ZoneInfo(classroom["timezone"])).date().isoformat(),
+                         (sid, center_id, uid, class_id, "UNIDENTIFIED", "",
+                          "Awaiting worksheet identification", datetime.now(ZoneInfo(center["timezone"])).date().isoformat(),
                           timestamp, timestamp))
             for n, key, content_type, size in objects:
                 conn.execute("""INSERT INTO submission_pages(submission_id,page_number,object_key,content_type,byte_size)
@@ -320,7 +367,8 @@ def create_app(settings=None):
     def classes(user=Depends(current_user)):
         with database.connect() as conn:
             if user["role"] == "ADMIN":
-                rows = conn.execute("SELECT id,name FROM classes WHERE center_id=?", (user["center_id"],)).fetchall()
+                rows = conn.execute("SELECT id,name FROM classes WHERE center_id=? AND id<>?",
+                                    (user["center_id"], unassigned_class_id(user["center_id"]))).fetchall()
             else:
                 rows = conn.execute(
                     """SELECT c.id,c.name FROM classes c JOIN class_memberships m ON m.class_id=c.id
@@ -330,7 +378,8 @@ def create_app(settings=None):
 
     def validate_class_ids(conn, ids, center_id):
         for class_id in ids:
-            if conn.execute("SELECT id FROM classes WHERE id=? AND center_id=?", (class_id, center_id)).fetchone() is None:
+            if (class_id == unassigned_class_id(center_id) or
+                    conn.execute("SELECT id FROM classes WHERE id=? AND center_id=?", (class_id, center_id)).fetchone() is None):
                 raise HTTPException(422, "A selected class does not belong to your center")
 
     @app.post("/admin/classes", status_code=201)
@@ -478,7 +527,7 @@ def create_app(settings=None):
     def student_report(submission_id: str, user=Depends(student)):
         with database.connect() as conn:
             row = get_or_404(conn.execute(
-                """SELECT e.id AS evaluation_id,e.id,e.revision,e.ai_raw_json,s.worksheet_title,s.subject,e.final_score,e.max_score,
+                """SELECT e.id AS evaluation_id,e.id,e.revision,e.ai_raw_json,e.parsed_key_id,s.worksheet_title,s.subject,e.final_score,e.max_score,
                           e.final_remarks,e.approved_at
                    FROM evaluations e JOIN submissions s ON s.id=e.submission_id
                    WHERE s.id=? AND s.student_id=? AND e.approval_status='APPROVED'""",
@@ -486,6 +535,10 @@ def create_app(settings=None):
             ).fetchone(), "Approved report is not available")
             ai = json.loads(row.pop("ai_raw_json"))
             marks = final_question_marks(conn, row, ai)
+            key = json.loads(conn.execute("SELECT key_json FROM parsed_keys WHERE id=?",
+                                          (row.pop("parsed_key_id"),)).fetchone()["key_json"])
+            summaries = {item["question_id"]: item["question_summary"] for item in key["items"]}
+            row["questions"] = report_questions(ai, marks, summaries)
             row.pop("id")
             row.pop("revision")
             row["question_marks"] = ([{"question_id": item["question_id"], "final_marks": marks[item["question_id"]],
@@ -502,9 +555,12 @@ def create_app(settings=None):
                    GROUP BY worksheet_id,worksheet_title ORDER BY worksheet_id""",
                 (user["center_id"], date.isoformat()),
             ).fetchall()
+            dates = conn.execute("""SELECT submission_date,COUNT(*) AS pending_count FROM submissions
+                WHERE center_id=? AND status='PENDING' GROUP BY submission_date ORDER BY submission_date DESC""",
+                (user["center_id"],)).fetchall()
         return {"date": date, "pending_count": sum(row["pending_count"] for row in rows),
                 "unique_worksheets": len({row["worksheet_id"] for row in rows}),
-                "worksheets": [dict(row) for row in rows]}
+                "worksheets": [dict(row) for row in rows], "pending_dates": [dict(row) for row in dates]}
 
     @app.post("/admin/batches", status_code=201)
     def start_batch(body: BatchRequest, user=Depends(admin)):
@@ -578,12 +634,78 @@ def create_app(settings=None):
         return {"parsed_key_id": row["id"], "key_hash": row["key_hash"], "max_score": row["max_score"],
                 "key": json.loads(row["key_json"])}
 
+    def submission_identity_rows(conn, center_id, condition, value):
+        rows = conn.execute("""SELECT s.id AS submission_id,s.submission_date,s.status,s.failure_code,
+                   s.worksheet_id,s.worksheet_title,s.subject,s.class_id,u.name AS student_name,c.name AS class_name,
+                   CASE WHEN u.active=0 AND u.email=u.id || '@guest.invalid' THEN 1 ELSE 0 END AS guest,
+                   e.id AS evaluation_id,e.approval_status,d.detected_student_name,d.detected_class_label,d.detected_section,
+                   d.pending_class_id,pc.name AS pending_class_name
+            FROM submissions s JOIN users u ON u.id=s.student_id JOIN classes c ON c.id=s.class_id
+            LEFT JOIN evaluations e ON e.submission_id=s.id LEFT JOIN submission_identity d ON d.submission_id=s.id
+            LEFT JOIN classes pc ON pc.id=d.pending_class_id
+            WHERE s.center_id=? AND """ + condition + " ORDER BY s.created_at DESC", (center_id, value)).fetchall()
+        result = [dict(row) for row in rows]
+        for row in result:
+            row["identity_pending"] = bool(row["guest"] and (row["student_name"] == UNKNOWN_NAME
+                                      or row["class_id"] == unassigned_class_id(center_id)))
+        return result
+
+    @app.get("/admin/submissions")
+    def admin_submissions(date: date, user=Depends(admin)):
+        with database.connect() as conn:
+            return submission_identity_rows(conn, user["center_id"], "s.submission_date=?", date.isoformat())
+
+    @app.get("/admin/submissions/{submission_id}")
+    def admin_submission(submission_id: str, user=Depends(admin)):
+        with database.connect() as conn:
+            rows = submission_identity_rows(conn, user["center_id"], "s.id=?", submission_id)
+            row = get_or_404(rows[0] if rows else None, "Submission not found")
+            row["pages"] = download_urls(conn, submission_id)
+            return row
+
+    def set_guest_class(conn, submission_id, student_id, class_id):
+        conn.execute("UPDATE submissions SET class_id=?,updated_at=? WHERE id=?", (class_id, now(), submission_id))
+        conn.execute("DELETE FROM class_memberships WHERE user_id=?", (student_id,))
+        conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (class_id, student_id))
+
+    def apply_pending_class(conn, submission_id):
+        row = conn.execute("""SELECT d.pending_class_id,s.student_id FROM submission_identity d
+            JOIN submissions s ON s.id=d.submission_id WHERE d.submission_id=?""", (submission_id,)).fetchone()
+        if row and row["pending_class_id"]:
+            set_guest_class(conn, submission_id, row["student_id"], row["pending_class_id"])
+            conn.execute("UPDATE submission_identity SET pending_class_id=NULL WHERE submission_id=?", (submission_id,))
+            return True
+        return False
+
+    @app.put("/admin/submissions/{submission_id}/identity")
+    def edit_submission_identity(submission_id: str, body: SubmissionIdentityUpdate, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            row = get_or_404(conn.lock_row("""SELECT s.id,s.student_id,s.class_id,s.status,u.email,u.active
+                FROM submissions s JOIN users u ON u.id=s.student_id WHERE s.id=? AND s.center_id=?""",
+                (submission_id, user["center_id"])).fetchone(), "Submission not found")
+            if row["active"] or row["email"] != f'{row["student_id"]}@guest.invalid':
+                raise HTTPException(409, "Only camera-uploaded student identities can be edited here")
+            if body.class_id is not None:
+                validate_class_ids(conn, [body.class_id], user["center_id"])
+                if row["status"] == "QUEUED":
+                    # Keep the current grading scope stable until the in-progress evaluation is committed.
+                    pending = body.class_id if body.class_id != row["class_id"] else None
+                    conn.execute("""INSERT INTO submission_identity(submission_id,detected_student_name,detected_class_label,
+                        detected_section,pending_class_id) VALUES(?,'','','',?) ON CONFLICT(submission_id)
+                        DO UPDATE SET pending_class_id=excluded.pending_class_id""", (submission_id, pending))
+                elif body.class_id != row["class_id"]:
+                    set_guest_class(conn, submission_id, row["student_id"], body.class_id)
+            if body.student_name is not None:
+                conn.execute("UPDATE users SET name=? WHERE id=?", (body.student_name, row["student_id"]))
+                conn.execute("UPDATE submissions SET updated_at=? WHERE id=?", (now(), submission_id))
+            return submission_identity_rows(conn, user["center_id"], "s.id=?", submission_id)[0]
+
     @app.get("/admin/evaluations/{evaluation_id}")
     def admin_evaluation(evaluation_id: str, user=Depends(admin)):
         with database.connect() as conn:
             row = get_or_404(conn.execute(
-                """SELECT e.*,s.class_id,s.student_id,s.subject,s.worksheet_title FROM evaluations e
-                   JOIN submissions s ON s.id=e.submission_id WHERE e.id=? AND s.center_id=?""",
+                """SELECT e.*,s.class_id,s.student_id,s.subject,s.worksheet_title,u.name AS student_name FROM evaluations e
+                   JOIN submissions s ON s.id=e.submission_id JOIN users u ON u.id=s.student_id WHERE e.id=? AND s.center_id=?""",
                 (evaluation_id, user["center_id"]),
             ).fetchone(), "Evaluation not found")
             result = review_detail(conn, row)
@@ -628,11 +750,33 @@ def create_app(settings=None):
         with database.connect(write=True) as conn:
             item = item_for_admin(conn, batch_id, submission_id, user, lock=True)
             check_lease(item, body.lease_token)
-            if item["worksheet_id"] not in ("UNIDENTIFIED", body.worksheet_id):
-                raise HTTPException(409, "Worksheet identification already set")
-            conn.execute("""UPDATE submissions SET worksheet_id=?,subject=?,worksheet_title=?,updated_at=? WHERE id=?""",
-                         (body.worksheet_id, body.subject, body.worksheet_title, now(), submission_id))
-        return {"submission_id": submission_id, "worksheet_id": body.worksheet_id}
+            if body.worksheet_id is not None:
+                if item["worksheet_id"] not in ("UNIDENTIFIED", body.worksheet_id):
+                    raise HTTPException(409, "Worksheet identification already set")
+                conn.execute("""UPDATE submissions SET worksheet_id=?,subject=?,worksheet_title=?,updated_at=? WHERE id=?""",
+                             (body.worksheet_id, body.subject, body.worksheet_title, now(), submission_id))
+            if any(field is not None for field in (body.student_name, body.class_label, body.section)):
+                student_row = conn.execute("""SELECT u.id,u.name,u.email,u.active FROM users u
+                    JOIN submissions s ON s.student_id=u.id WHERE s.id=?""", (submission_id,)).fetchone()
+                if not student_row["active"] and student_row["email"] == f'{student_row["id"]}@guest.invalid':
+                    name = " ".join((body.student_name or "").split())
+                    class_label, section = (body.class_label or "").strip(), (body.section or "").strip()
+                    conn.execute("""INSERT INTO submission_identity(submission_id,detected_student_name,detected_class_label,
+                        detected_section) VALUES(?,?,?,?) ON CONFLICT(submission_id)
+                        DO UPDATE SET detected_student_name=excluded.detected_student_name,
+                        detected_class_label=excluded.detected_class_label,detected_section=excluded.detected_section""",
+                        (submission_id, name, class_label, section))
+                    if student_row["name"] == UNKNOWN_NAME and name:
+                        conn.execute("UPDATE users SET name=? WHERE id=?", (name, student_row["id"]))
+                    if item["worksheet_id"] == "UNIDENTIFIED":
+                        manual_class_applied = apply_pending_class(conn, submission_id)
+                        if not manual_class_applied and item["class_id"] == unassigned_class_id(user["center_id"]):
+                            classes = conn.execute("SELECT id,name FROM classes WHERE center_id=? AND id<>?",
+                                (user["center_id"], item["class_id"])).fetchall()
+                            class_id = match_class(classes, class_label, section)
+                            if class_id:
+                                set_guest_class(conn, submission_id, student_row["id"], class_id)
+            return submission_identity_rows(conn, user["center_id"], "s.id=?", submission_id)[0]
 
     @app.post("/admin/parsed-keys", status_code=201)
     def put_key(body: KeyRequest, user=Depends(admin)):
@@ -735,6 +879,7 @@ def create_app(settings=None):
                          (batch_id, submission_id))
             conn.execute("UPDATE submissions SET status='EVALUATED',failure_code=NULL,updated_at=? WHERE id=?",
                          (timestamp, submission_id))
+            apply_pending_class(conn, submission_id)
             finish_batch(conn, batch_id)
         return {"evaluation_id": eid, "status": "EVALUATED", "approval_status": "PENDING_REVIEW"}
 
@@ -750,6 +895,7 @@ def create_app(settings=None):
                          (body.failure_code, body.error, batch_id, submission_id))
             conn.execute("UPDATE submissions SET status='FAILED',failure_code=?,updated_at=? WHERE id=?",
                          (body.failure_code, now(), submission_id))
+            apply_pending_class(conn, submission_id)
             finish_batch(conn, batch_id)
         return {"status": "FAILED", "failure_code": body.failure_code}
 
@@ -759,8 +905,8 @@ def create_app(settings=None):
                         e.approval_status,e.revision,s.worksheet_title,s.subject,s.class_id,u.name AS student_name
                  FROM evaluations e JOIN submissions s ON s.id=e.submission_id
                  JOIN class_memberships m ON m.class_id=s.class_id JOIN users u ON u.id=s.student_id
-                 WHERE m.user_id=? AND s.center_id=?"""
-        params = [user["id"], user["center_id"]]
+                 WHERE m.user_id=? AND s.center_id=? AND (u.active<>0 OR u.name<>?)"""
+        params = [user["id"], user["center_id"], UNKNOWN_NAME]
         if class_id is not None:
             sql += " AND s.class_id=?"
             params.append(class_id)

@@ -263,7 +263,10 @@ def run_attempt(item, row, attempt_dir, timeout, guidance_file=None):
                                 if sys.platform == "win32" else 0,
                                 start_new_session=sys.platform != "win32")
     if result.returncode:
-        raise RuntimeError(f"Grader exited {result.returncode}; see {attempt_dir / 'runner.log'}")
+        log_path = attempt_dir / "runner.log"
+        lines = [line.strip() for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+        reason = lines[-1][:1000] if lines else "No error output was captured"
+        raise RuntimeError(f"Grader exited {result.returncode}: {reason}. See {log_path}")
     return read_completed(attempt_dir, row["key_hash"], Path(row["key_path"]))
 
 

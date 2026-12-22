@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import batch_runner as batch
+import api_batch_runner as api_batch
 
 
 KEY = {
@@ -63,6 +64,32 @@ class BatchRunnerTests(unittest.TestCase):
                 patch.object(batch, "prepare_normalized_key", side_effect=write_key) as parse:
             batch.preflight(self.db, self.manifest["submissions"], self.root, 5)
         return parse.call_count
+
+    def test_heading_identification_saves_student_identity_before_matching_key(self):
+        from unittest.mock import Mock
+
+        heading = {'student_name': 'Sample Student', 'class_label': 'Class 6', 'section': 'A',
+                   'subject': 'Science', 'chapter': 'Chapter 10', 'worksheet_number': '2',
+                   'worksheet_title': 'Animal Life Cycles', 'uncertainties': []}
+        remote = {'batch': {'id': 'camera-batch'}, 'items': [{'submission_id': 'camera-copy',
+                  'state': 'QUEUED', 'worksheet_id': 'UNIDENTIFIED', 'class_name': 'Unassigned class',
+                  'guest': 1, 'identity_pending': True}]}
+        client = Mock()
+        client.request.side_effect = [
+            {'lease_token': 'token', 'pages': [{'page_number': 1, 'url': 'http://test/image'}]},
+            {'worksheet_id': 'UNIDENTIFIED', 'student_name': 'Sample Student', 'class_name': 'Class 6 A'},
+            {'worksheet_id': 'worksheet-1'}, remote,
+        ]
+        key = {**KEY, 'worksheet_title': 'Class 6 Science Chapter 10 Worksheet 2 Animal Life Cycles'}
+        with patch.object(api_batch, 'prepare_key', return_value=('hash', [self.page])), \
+                patch.object(api_batch, 'prepare_normalized_key', return_value=key), \
+                patch.object(api_batch, 'read_heading', return_value=heading), \
+                patch.object(api_batch, 'download_page'):
+            api_batch.identify_pending(client, remote, {'worksheets': {'worksheet-1': str(self.key)}}, self.root, 5)
+        requests = client.request.call_args_list
+        self.assertEqual(requests[1].kwargs['json'], {'lease_token': 'token', 'student_name': 'Sample Student',
+                         'class_label': 'Class 6', 'section': 'A'})
+        self.assertEqual(requests[2].kwargs['json']['worksheet_id'], 'worksheet-1')
 
     def completed_artifact(self, sid, attempt):
         directory = self.root / "submissions" / sid / f"attempt-{attempt}"

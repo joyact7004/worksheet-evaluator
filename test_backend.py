@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -73,6 +74,150 @@ class BackendWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
+    def test_student_submissions_accept_more_than_ten_pages(self):
+        pages = [{"content_type": "image/png", "data": base64.b64encode(IMAGE).decode("ascii")}
+                 for _ in range(12)]
+        with patch("httpx.put", side_effect=lambda url, headers, content, timeout:
+                   self.client.put(url, headers=headers, content=content)):
+            guest = self.client.post("/public/submissions", json={
+                "center_id": "c", "class_id": "a", "student_name": "Multi-page student", "pages": pages,
+            })
+        self.assertEqual(guest.status_code, 201, guest.text)
+        sid = guest.json()["submission_id"]
+        with self.app.state.database.connect() as conn:
+            stored = conn.execute("SELECT page_number,object_key,byte_size FROM submission_pages WHERE submission_id=? ORDER BY page_number",
+                                  (sid,)).fetchall()
+        self.assertEqual([row["page_number"] for row in stored], list(range(1, 13)))
+        self.assertTrue(all(row["byte_size"] == len(IMAGE) for row in stored))
+        self.assertEqual(len({row["object_key"] for row in stored}), 12)
+        with self.app.state.database.connect(write=True) as conn:
+            conn.execute("UPDATE submissions SET submission_date=? WHERE id=?", ("2000-01-01", sid))
+        admin = self.login("admin")
+        preview = self.client.get("/admin/batch-preview", headers=admin, params={"date": "2000-01-02"}).json()
+        self.assertEqual(preview["pending_count"], 0)
+        self.assertEqual(preview["pending_dates"], [{"submission_date": "2000-01-01", "pending_count": 1}])
+        student = self.login("student")
+        reserved = self.client.post("/student/submissions", headers=student, json={
+            "class_id": "a", "worksheet_id": "ws-1", "subject": "Science", "worksheet_title": "Science practice",
+            "pages": [{"content_type": page["content_type"]} for page in pages],
+        })
+        self.assertEqual(reserved.status_code, 201, reserved.text)
+        self.assertEqual([page["page_number"] for page in reserved.json()["pages"]], list(range(1, 13)))
+
+    def test_public_upload_class_lookup_one_center_or_qr(self):
+        direct = self.client.get("/public/classes")
+        self.assertEqual(direct.status_code, 200, direct.text)
+        self.assertEqual({entry["center_id"] for entry in direct.json()}, {"c"})
+        self.assertEqual({entry["id"] for entry in direct.json()}, {"a", "b"})
+        with self.app.state.database.connect(write=True) as conn:
+            conn.execute("INSERT INTO centers VALUES(?,?,?)", ("other", "Other center", "UTC"))
+            conn.execute("INSERT INTO classes VALUES(?,?,?)", ("other-a", "other", "Class A"))
+        self.assertEqual(self.client.get("/public/classes").status_code, 400)
+        with_qr = self.client.get("/public/classes", params={"center_id": "c"})
+        self.assertEqual({entry["id"] for entry in with_qr.json()}, {"a", "b"})
+
+    def test_camera_upload_detects_identity_and_admin_can_correct_it(self):
+        from backend.submission_identity import UNKNOWN_NAME, unassigned_class_id
+
+        with self.app.state.database.connect(write=True) as conn:
+            conn.execute("UPDATE classes SET name=? WHERE id=?", ("Class 6 A", "a"))
+            conn.execute("UPDATE classes SET name=? WHERE id=?", ("Class 6 B", "b"))
+        self.assertEqual(self.client.get('/public/center').json(), {'center_id': 'c'})
+        with patch('httpx.put', side_effect=lambda url, headers, content, timeout:
+                   self.client.put(url, headers=headers, content=content)):
+            response = self.client.post('/public/submissions', json={'pages': [
+                {'content_type': 'image/png', 'data': base64.b64encode(IMAGE).decode('ascii')}]})
+        self.assertEqual(response.status_code, 201, response.text)
+        sid = response.json()['submission_id']
+        admin, teacher, other_teacher = [self.login(i) for i in ('admin', 'teacher', 'other-teacher')]
+        detail_path = f'/admin/submissions/{sid}'
+        identity_path = detail_path + '/identity'
+        detail = self.client.get(detail_path, headers=admin).json()
+        self.assertEqual(detail['student_name'], UNKNOWN_NAME)
+        self.assertEqual(detail['class_id'], unassigned_class_id('c'))
+        self.assertTrue(detail['identity_pending'])
+        self.assertEqual({c['id'] for c in self.client.get('/classes', headers=admin).json()}, {'a', 'b'})
+        self.assertEqual({c['id'] for c in self.client.get('/public/classes').json()}, {'a', 'b'})
+        self.assertEqual(self.client.get(detail_path, headers=teacher).status_code, 403)
+        self.assertEqual(self.client.put(identity_path, headers=teacher, json={'student_name': 'Changed'}).status_code, 403)
+        day = detail['submission_date']
+        uploads = self.client.get('/admin/submissions', headers=admin, params={'date': day}).json()
+        self.assertEqual([item['submission_id'] for item in uploads], [sid])
+        batch = self.client.post('/admin/batches', headers=admin, json={'date': day, 'idempotency_key': 'camera-test-01'}).json()
+        endpoint = f"/admin/batches/{batch['batch']['id']}/items/{sid}"
+        lease = self.client.post(endpoint+'/claim', headers=admin, json={'worker_id': 'runner'}).json()['lease_token']
+        detection = {'lease_token': lease, 'student_name': '  Sample   Student ', 'class_label': 'Class 6', 'section': ''}
+        result = self.client.put(endpoint+'/identification', headers=admin, json=detection).json()
+        self.assertEqual(result['student_name'], 'Sample Student')
+        self.assertTrue(result['identity_pending'])
+        self.assertEqual(result['detected_class_label'], 'Class 6')
+        result = self.client.put(endpoint+'/identification', headers=admin, json={**detection, 'section': 'A'}).json()
+        self.assertEqual(result['class_id'], 'a')
+        self.assertFalse(result['identity_pending'])
+        self.assertEqual(self.client.put(identity_path, headers=admin, json={'student_name': 'Corrected Name'}).status_code, 200)
+        result = self.client.put(endpoint+'/identification', headers=admin, json={**detection, 'section': 'B',
+            'worksheet_id': 'ws-1', 'subject': 'Science', 'worksheet_title': 'Science practice'}).json()
+        self.assertEqual(result['class_id'], 'a')
+        self.assertEqual(result['student_name'], 'Corrected Name')
+        self.assertEqual(result['worksheet_id'], 'ws-1')
+        queued_correction = self.client.put(identity_path, headers=admin, json={'class_id': 'b'})
+        self.assertEqual(queued_correction.status_code, 200, queued_correction.text)
+        self.assertEqual(queued_correction.json()['class_id'], 'a')
+        self.assertEqual(queued_correction.json()['pending_class_id'], 'b')
+        key = self.client.post('/admin/parsed-keys', headers=admin, json={'worksheet_id': 'ws-1',
+            'pdf_sha256': 'a'*64, 'parser_version': 'test-v1', 'key': KEY}).json()
+        guidance = self.client.post(f"/admin/batches/{batch['batch']['id']}/grading-guidance", headers=admin,
+            json={'class_id': 'a', 'parsed_key_id': key['parsed_key_id']}).json()
+        evaluated = self.client.put(endpoint+'/evaluation', headers=admin, json={'lease_token': lease,
+            'parsed_key_id': key['parsed_key_id'], 'evaluation': AI, 'guidance_snapshot_id': guidance['snapshot_id'],
+            'guidance_rules_hash': guidance['rules_hash'], 'grader_version': 'a'*64})
+        self.assertEqual(evaluated.status_code, 200, evaluated.text)
+        eid = evaluated.json()['evaluation_id']
+        report = f'/teacher/evaluations/{eid}'
+        self.assertEqual(self.client.get(report, headers=teacher).status_code, 404)
+        self.assertEqual(self.client.get(report, headers=other_teacher).status_code, 200)
+        self.assertIsNone(self.client.get(detail_path, headers=admin).json()['pending_class_id'])
+        corrected = self.client.put(identity_path, headers=admin, json={'student_name': 'Final Name', 'class_id': 'a'})
+        self.assertEqual(corrected.status_code, 200, corrected.text)
+        self.assertEqual(self.client.get(report, headers=other_teacher).status_code, 404)
+        self.assertEqual(self.client.get(report, headers=teacher).json()['student_name'], 'Final Name')
+        with self.app.state.database.connect() as conn:
+            memberships = conn.execute('SELECT m.class_id FROM class_memberships m JOIN submissions s ON s.student_id=m.user_id WHERE s.id=?', (sid,)).fetchall()
+        self.assertEqual([row['class_id'] for row in memberships], ['a'])
+
+    def test_database_connection_error_returns_reference(self):
+        from psycopg import OperationalError
+        with patch.object(self.app.state.database, "connect", side_effect=OperationalError("database offline")), \
+                patch("backend.app.record_api_failure") as log:
+            response = self.client.get("/health")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn(response.json()["error_reference"], response.json()["detail"])
+        self.assertEqual(log.call_args.args[2], response.json()["error_reference"])
+
+    def test_batch_history_exposes_current_submission_status_after_retry(self):
+        student, admin = self.login("student"), self.login("admin")
+        reserved = self.reserve(student)
+        sid = reserved["submission_id"]
+        page = reserved["pages"][0]
+        self.assertEqual(self.client.put(page["url"], headers=page["headers"], content=IMAGE).status_code, 200)
+        self.assertEqual(self.client.post(f"/student/submissions/{sid}/complete", headers=student).status_code, 200)
+        batch_body = {"date": reserved["submission_date"], "idempotency_key": "retry-first-batch"}
+        batch = self.client.post("/admin/batches", headers=admin, json=batch_body).json()
+        bid = batch["batch"]["id"]
+        item = f"/admin/batches/{bid}/items/{sid}"
+        lease = self.client.post(item + "/claim", headers=admin, json={"worker_id": "test"}).json()
+        self.assertEqual(self.client.post(item + "/fail", headers=admin, json={
+            "lease_token": lease["lease_token"], "failure_code": "TEST", "error": "Example failure",
+        }).status_code, 200)
+        self.assertEqual(self.client.post(f"/admin/submissions/{sid}/retry", headers=admin).status_code, 200)
+        history = self.client.get(f"/admin/batches/{bid}", headers=admin).json()["items"][0]
+        self.assertEqual((history["state"], history["submission_status"]), ("FAILED", "PENDING"))
+        self.assertEqual(self.client.post("/admin/batches", headers=admin, json={
+            **batch_body, "idempotency_key": "retry-second-batch",
+        }).status_code, 201)
+        history = self.client.get(f"/admin/batches/{bid}", headers=admin).json()["items"][0]
+        self.assertEqual((history["state"], history["submission_status"]), ("FAILED", "QUEUED"))
+
     def test_admin_class_and_teacher_management(self):
         admin, teacher = self.login('admin'), self.login('teacher')
         data = {'class_name': '6', 'section': 'A'}
@@ -115,6 +260,38 @@ class BackendWorkflowTests(unittest.TestCase):
         self.assertIn('&lt;script&gt;', html)
         self.assertNotIn('<script>', html)
         self.assertIn('&lt;Student&gt;', html)
+
+    def test_report_question_status_and_feedback(self):
+        from desktop.report import render_report
+        from backend.report_data import report_questions
+
+        items = [
+            {**AI['items'][0], 'question_id': '1', 'student_answer': 'F'},
+            {**AI['items'][0], 'question_id': '2', 'awarded_marks': 0, 'student_answer': '<T>',
+             'reason': 'The statement is false.'},
+            {**AI['items'][0], 'question_id': '3', 'max_marks': 2, 'awarded_marks': 1,
+             'student_answer': 'One part', 'reason': 'The second part is missing.'},
+            {**AI['items'][0], 'question_id': '4', 'awarded_marks': 1, 'reason': 'AI said correct.'},
+        ]
+        marks = {'1': 1, '2': 0, '3': 1, '4': 0}
+        summaries = {'1': 'A statement', '2': 'Another statement'}
+        ai = {'items': items}
+        questions = report_questions(ai, marks, summaries)
+        self.assertEqual([q['status'] for q in questions], ['correct', 'incorrect', 'partial', 'incorrect'])
+        self.assertEqual(questions[0]['feedback'], '')
+        self.assertEqual(questions[1]['feedback'], 'The statement is false.')
+        self.assertIn('teacher adjusted', questions[3]['feedback'])
+        self.assertTrue(all(q['status'] == 'unavailable' for q in report_questions(ai, None, summaries)))
+        detail = dict(approval_status='APPROVED', final_score=2, max_score=5, final_remarks='',
+                      ai_raw_json=ai, final_question_marks=marks, question_summaries=summaries)
+        html = render_report(detail, {})
+        self.assertEqual(html.count('<details class="question '), 4)
+        self.assertIn('Your answer', html)
+        self.assertIn('Expected answer', html)
+        self.assertIn('&lt;T&gt;', html)
+        self.assertIn('The statement is false.', html)
+        self.assertIn('The second part is missing.', html)
+        self.assertNotIn('AI said correct.', html)
 
     def test_upload_batch_commit_review_and_publish(self):
         student, admin, teacher = [self.login(i) for i in ("student", "admin", "teacher")]
@@ -241,6 +418,12 @@ class BackendWorkflowTests(unittest.TestCase):
         self.assertEqual(published["question_marks"], [{"question_id": "1", "final_marks": 0, "max_marks": 1},
                                                         {"question_id": "2", "final_marks": 1.5, "max_marks": 2}])
         self.assertNotIn("improvement_feedback", published)
+        self.assertEqual([q['status'] for q in published['questions']], ['incorrect', 'partial'])
+        self.assertEqual(published['questions'][0]['student_answer'], 'F')
+        self.assertEqual(published['questions'][0]['expected_answer'], 'False')
+        self.assertEqual(published['questions'][1]['question_summary'], 'Explain a concept')
+        self.assertNotIn('evidence', published['questions'][0])
+        self.assertNotIn('review_reason', published['questions'][0])
         detail = self.client.get(f"/teacher/evaluations/{eid}", headers=teacher).json()
         from desktop.report import render_report
         html = render_report(detail, {"student_name": "Test student"})

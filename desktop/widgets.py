@@ -254,9 +254,9 @@ def rows(widget, values):
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setToolTip(item.text())
             status = item.text().strip().lower()
-            if status in ("approved", "evaluated", "ready", "clear", "completed", "published"):
+            if status in ("approved", "evaluated", "evaluated on retry", "ready", "clear", "completed", "published"):
                 item.setForeground(QColor("#23664E"))
-            elif status in ("pending review", "pending", "flagged", "review", "queued", "running", "claimed / grading"):
+            elif status in ("pending review", "pending", "flagged", "review", "queued", "requeued", "retry queued", "running", "claimed / grading"):
                 item.setForeground(QColor("#955012"))
             elif status in ("failed", "missing", "missing pdf"):
                 item.setForeground(QColor("#A03838"))

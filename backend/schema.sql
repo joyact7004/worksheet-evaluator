@@ -42,6 +42,13 @@ CREATE TABLE IF NOT EXISTS submissions (
     failure_code TEXT
 );
 CREATE INDEX IF NOT EXISTS submissions_batch_idx ON submissions(center_id, submission_date, status);
+CREATE TABLE IF NOT EXISTS submission_identity (
+    submission_id TEXT PRIMARY KEY REFERENCES submissions(id),
+    detected_student_name TEXT NOT NULL,
+    detected_class_label TEXT NOT NULL,
+    detected_section TEXT NOT NULL,
+    pending_class_id TEXT REFERENCES classes(id)
+);
 CREATE TABLE IF NOT EXISTS submission_pages (
     submission_id TEXT NOT NULL REFERENCES submissions(id),
     page_number INTEGER NOT NULL CHECK (page_number > 0),

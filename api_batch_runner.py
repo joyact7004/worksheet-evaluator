@@ -15,8 +15,9 @@ import tempfile
 import httpx
 
 import batch_runner as runner
-from grade_worksheet import KEY_SCHEMA, KEY_SKILL, ROOT, prepare_key, prepare_normalized_key
+from grade_worksheet import KEY_SCHEMA, KEY_SKILL, ROOT, prepare_key, prepare_normalized_key, resolve_local_tool
 from read_worksheet_heading import read_heading
+from evaluation_log import record_evaluation_event
 
 
 class ApiError(RuntimeError):
@@ -64,11 +65,19 @@ class BackendClient:
         token = self.request("POST", "/auth/login", json={"email": email, "password": password})["access_token"]
         self.http.headers["Authorization"] = "Bearer " + token
 
-    def request(self, method, path, **kwargs):
-        try:
-            response = self.http.request(method, path, **kwargs)
-        except httpx.HTTPError as exc:
-            raise ApiError(f"{method} {path}: {type(exc).__name__}") from exc
+    def request(self, method, path, *, transient_retries=0, **kwargs):
+        for attempt in range(transient_retries + 1):
+            try:
+                response = self.http.request(method, path, **kwargs)
+            except httpx.HTTPError as exc:
+                if attempt == transient_retries:
+                    raise ApiError(f"{method} {path}: {type(exc).__name__}") from exc
+                record_evaluation_event("api_retry", detail=f"{method} {path}: {type(exc).__name__}", attempt=attempt + 1)
+            else:
+                if response.status_code not in (500, 502, 503, 504) or attempt == transient_retries:
+                    break
+                record_evaluation_event("api_retry", detail=f"{method} {path}: HTTP {response.status_code}", attempt=attempt + 1)
+            time.sleep(2 ** attempt)
         if response.is_error:
             try:
                 detail = response.json().get("detail", "")
@@ -126,13 +135,15 @@ def identify_pending(client, batch, registry, job_dir, timeout):
                 key = prepare_normalized_key(pages, Path(tmp), timeout)
             candidates[wid] = key["worksheet_title"]
         except (OSError, RuntimeError, ValueError) as exc:
+            record_evaluation_event("answer_key_preparation_failed", batch_id=batch["batch"]["id"],
+                                    detail=exc, worksheet_id=wid, error_type=type(exc).__name__)
             print(f"Could not prepare answer key {Path(pdf).name}: {exc}", flush=True)
     for item in batch["items"]:
-        if item["state"] != "QUEUED" or item["worksheet_id"] != "UNIDENTIFIED":
+        if not needs_heading(item):
             continue
         sid = item["submission_id"]
         endpoint = f"/admin/batches/{batch['batch']['id']}/items/{sid}"
-        lease = client.request("POST", endpoint + "/claim",
+        lease = client.request("POST", endpoint + "/claim", transient_retries=2,
                                json={"worker_id": f"local-{batch['batch']['id']}-{sid}"})
         try:
             pages = []
@@ -141,11 +152,17 @@ def identify_pending(client, batch, registry, job_dir, timeout):
                 download_page(page["url"], path)
                 pages.append(path)
             heading_dir = job_dir / "headings" / sid
-            heading_file = heading_dir / "heading.json"
+            heading_file = heading_dir / "heading-v2.json"
             if heading_file.exists():
                 heading = json.loads(heading_file.read_text(encoding="utf-8"))
             else:
                 heading = read_heading(pages, heading_dir, timeout)
+            if item.get("guest"):
+                identity = client.request("PUT", endpoint + "/identification", json={
+                    "lease_token": lease["lease_token"], "student_name": heading["student_name"][:150],
+                    "class_label": heading["class_label"][:150], "section": heading["section"][:80],
+                })
+                item = {**item, **identity}
             normalize = lambda value: re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
             title = normalize(heading["worksheet_title"])
             subject = normalize(heading["subject"])
@@ -153,7 +170,7 @@ def identify_pending(client, batch, registry, job_dir, timeout):
             selected_class = re.search(r"\b(?:class|grade)\s*(\d+)\b", item["class_name"], re.IGNORECASE)
             heading_class = re.search(r"\b(?:class|grade)\s*(\d+)\b", heading["class_label"], re.IGNORECASE)
             chapter = re.search(r"\bchapter\s*(\d+)\b", heading["chapter"], re.IGNORECASE)
-            if selected_class and heading_class and selected_class.group(1) != heading_class.group(1):
+            if not item.get("guest") and selected_class and heading_class and selected_class.group(1) != heading_class.group(1):
                 raise ValueError("Selected class does not match worksheet heading")
             matches = [wid for wid, key_title in candidates.items()
                        if title and subject and number and title in normalize(key_title)
@@ -171,11 +188,17 @@ def identify_pending(client, batch, registry, job_dir, timeout):
             })
             print(f"{sid}: identified as {matches[0]}", flush=True)
         except (ValueError, OSError, RuntimeError, ApiError) as exc:
+            record_evaluation_event("identification_failed", batch_id=batch["batch"]["id"], submission_id=sid,
+                                    detail=exc, error_type=type(exc).__name__)
             client.request("POST", endpoint + "/fail", json={
                 "lease_token": lease["lease_token"], "failure_code": "IDENTIFICATION_FAILED", "error": str(exc)[:2000],
             })
             print(f"{sid}: identification requires admin review: {exc}", flush=True)
     return client.request("GET", f"/admin/batches/{batch['batch']['id']}")
+
+
+def needs_heading(item):
+    return item["state"] == "QUEUED" and item["worksheet_id"] == "UNIDENTIFIED"
 
 
 def make_manifest(batch, registry, job_dir):
@@ -244,7 +267,7 @@ class RemoteBatch:
             print(f"Backend rubric registered: {row['worksheet_id']}", flush=True)
 
     def claim(self, sid):
-        return self.client.request("POST", self.endpoint(sid) + "/claim",
+        return self.client.request("POST", self.endpoint(sid) + "/claim", transient_retries=2,
                                    json={"worker_id": f"local-{self.batch_id}-{sid}"})
 
     def prepare_guidance(self, db, batch, job_dir):
@@ -303,15 +326,21 @@ class RemoteBatch:
 
     def worker(self, item, row, attempt_dir, timeout):
         sid = item["submission_id"]
-        lease = self.claim(sid)
-        with self.heartbeat(sid, lease):
-            path, result = runner.run_attempt(item, row, attempt_dir, timeout, guidance_file=self.guidance_files[sid])
+        try:
+            lease = self.claim(sid)
+            with self.heartbeat(sid, lease):
+                path, result = runner.run_attempt(item, row, attempt_dir, timeout, guidance_file=self.guidance_files[sid])
             try:
                 self.commit(sid, row, lease, result, path)
                 print(f"{sid}: backend evaluation committed", flush=True)
             except ApiError as exc:
                 # The complete local artifact is retained. Reconciliation resends it without another model call.
+                record_evaluation_event("evaluation_sync_pending", batch_id=self.batch_id, submission_id=sid, detail=exc)
                 print(f"{sid}: result saved locally; backend sync pending ({exc})", flush=True)
+        except Exception as exc:
+            record_evaluation_event("evaluation_attempt_failed", batch_id=self.batch_id, submission_id=sid,
+                                    detail=exc, error_type=type(exc).__name__, attempt=attempt_dir.name)
+            raise
         return path, result
 
     def reconcile(self, db):
@@ -333,11 +362,29 @@ class RemoteBatch:
                     })
                 print(f"{sid}: backend state reconciled", flush=True)
             except (ApiError, OSError, ValueError) as exc:
+                record_evaluation_event("backend_reconcile_failed", batch_id=self.batch_id, submission_id=sid, detail=exc)
                 print(f"{sid}: backend sync remains pending: {exc}", flush=True)
         return self.client.request("GET", f"/admin/batches/{self.batch_id}")
 
 
 def run_api_batch(client, batch_id, registry, job_dir, workers=2, timeout=240):
+    record_evaluation_event("batch_started", batch_id=batch_id)
+    try:
+        result = _run_api_batch(client, batch_id, registry, job_dir, workers, timeout)
+    except Exception as exc:
+        record_evaluation_event("batch_failed", batch_id=batch_id, detail=exc, error_type=type(exc).__name__)
+        raise
+    for item in result["items"]:
+        if item["state"] == "FAILED":
+            record_evaluation_event("submission_failed", batch_id=batch_id, submission_id=item["submission_id"],
+                                    detail=item.get("error"), failure_code=item.get("failure_code"))
+    record_evaluation_event("batch_finished", batch_id=batch_id, status=result["batch"]["status"],
+                            evaluated=sum(item["state"] == "EVALUATED" for item in result["items"]),
+                            failed=sum(item["state"] == "FAILED" for item in result["items"]))
+    return result
+
+
+def _run_api_batch(client, batch_id, registry, job_dir, workers, timeout):
     job_dir = job_dir.resolve()
     job_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -345,7 +392,8 @@ def run_api_batch(client, batch_id, registry, job_dir, workers=2, timeout=240):
     with runner.batch_lock(job_dir / "batch.lock"):
         registry = discover_keys(registry)
         batch = client.request("GET", f"/admin/batches/{batch_id}")
-        if any(item["state"] == "QUEUED" and item["worksheet_id"] == "UNIDENTIFIED" for item in batch["items"]):
+        if any(needs_heading(item) for item in batch["items"]):
+            resolve_local_tool("codex")
             batch = identify_pending(client, batch, registry, job_dir, timeout)
         manifest = make_manifest(batch, registry, job_dir)
         if not manifest["submissions"]:
@@ -366,6 +414,8 @@ def run_api_batch(client, batch_id, registry, job_dir, workers=2, timeout=240):
             runner.preflight(db, manifest["submissions"], job_dir, timeout)
             remote.register_keys(db)
             remote.prepare_guidance(db, batch, job_dir)
+            if db.execute("SELECT 1 FROM submissions WHERE state='QUEUED' LIMIT 1").fetchone():
+                resolve_local_tool("codex")
             runner.execute(db, manifest["submissions"], job_dir, workers, timeout, run_worker=remote.worker)
             final = remote.reconcile(db)
             write_json(job_dir / "backend-summary.json", final)

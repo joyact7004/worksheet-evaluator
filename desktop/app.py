@@ -20,7 +20,9 @@ import socket
 from api_batch_runner import BackendClient, run_api_batch, write_json, discover_keys, KEY_FOLDER
 from .widgets import ImageViewer, configure_style, button, card, icon, label, metric, rows, selected, table, worksheet_art
 from .management import ManagementPage
+from .identity import SubmissionIdentityDialog
 from .report import render_report
+from evaluation_log import LOG_PATH as EVALUATION_LOG_PATH, record_evaluation_event
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -241,9 +243,13 @@ class AdminPage(QWidget):
         super().__init__()
         self.app = app
         self.current_batch_id = None
+        self.current_batch_date = None
         self.batch_items = {}
+        self.upload_items = {}
+        self.requeued_items = set()
         self.running = False
         self.polling = False
+        self.retrying = False
         self.start_request = None
         self.timer = QTimer(self)
         self.timer.setInterval(5000)
@@ -259,6 +265,9 @@ class AdminPage(QWidget):
         header.addStretch()
         qr = button("Student upload QR", glyph="qr")
         qr.clicked.connect(self.show_upload_qr)
+        view_log = button("Evaluation log", glyph="document")
+        view_log.clicked.connect(self.open_evaluation_log)
+        header.addWidget(view_log, alignment=Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(qr, alignment=Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(header)
         banner = QFrame()
@@ -303,6 +312,10 @@ class AdminPage(QWidget):
         controls.addWidget(self.preview_note, 1)
         controls.addWidget(attach)
         top.addLayout(controls)
+        self.pending_date_button = button("View pending date")
+        self.pending_date_button.clicked.connect(self.go_to_pending_date)
+        self.pending_date_button.hide()
+        top.addWidget(self.pending_date_button, alignment=Qt.AlignmentFlag.AlignRight)
         panes = QSplitter(Qt.Orientation.Horizontal)
         self.batch_tabs = QTabWidget()
         self.batch_tabs.addTab(pane, "Pending groups")
@@ -311,6 +324,17 @@ class AdminPage(QWidget):
         self.history.itemSelectionChanged.connect(self.history_selected)
         h.addWidget(self.history)
         self.batch_tabs.addTab(history, "Batch history")
+        uploads, upload_layout = card("Uploaded worksheets")
+        upload_layout.addWidget(label("Select a worksheet to review or correct the student name and class.", "muted", True))
+        self.uploads = table(["Student / Class", "Worksheet", "Status"])
+        self.uploads.doubleClicked.connect(self.edit_uploaded_identity)
+        upload_layout.addWidget(self.uploads, 1)
+        self.edit_upload = button("Edit student details", True)
+        self.edit_upload.setEnabled(False)
+        self.edit_upload.clicked.connect(self.edit_uploaded_identity)
+        self.uploads.itemSelectionChanged.connect(self.update_upload_selection)
+        upload_layout.addWidget(self.edit_upload)
+        self.batch_tabs.addTab(uploads, "Uploaded worksheets")
         panes.addWidget(self.batch_tabs)
         batch, bx = card("Selected batch")
         batch_controls = QHBoxLayout()
@@ -335,9 +359,27 @@ class AdminPage(QWidget):
         self.items.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.items.doubleClicked.connect(self.open_evaluation)
         bx.addWidget(self.items)
+        self.failure_detail = label("", "warning", True)
+        self.failure_detail.hide()
+        bx.addWidget(self.failure_detail)
+        self.run_error = label("", "warning", True)
+        self.run_error.hide()
+        bx.addWidget(self.run_error)
+        item_actions = QHBoxLayout()
+        item_actions.addStretch()
+        self.retry_button = button("Retry failed submission", glyph="refresh")
+        self.retry_button.setEnabled(False)
+        self.retry_button.clicked.connect(self.retry_failed_submission)
+        item_actions.addWidget(self.retry_button)
+        self.edit_batch_identity = button("Edit student details")
+        self.edit_batch_identity.setEnabled(False)
+        self.edit_batch_identity.clicked.connect(self.edit_selected_batch_identity)
+        item_actions.addWidget(self.edit_batch_identity)
         review = button("View selected evaluation")
         review.clicked.connect(self.open_evaluation)
-        bx.addWidget(review, alignment=Qt.AlignmentFlag.AlignRight)
+        item_actions.addWidget(review)
+        bx.addLayout(item_actions)
+        self.items.itemSelectionChanged.connect(self.update_batch_selection)
         panes.addWidget(batch)
         panes.setStretchFactor(0, 2)
         panes.setStretchFactor(1, 3)
@@ -388,14 +430,20 @@ class AdminPage(QWidget):
 
         def fetch():
             return (client.request("GET", "/admin/batch-preview", params={"date": day}),
-                    client.request("GET", "/admin/batches", params={"date": day}))
+                    client.request("GET", "/admin/batches", params={"date": day}),
+                    client.request("GET", "/admin/submissions", params={"date": day}))
 
         def apply(result):
             if day != self.selected_date():
                 return
-            preview, batches = result
+            preview, batches, uploads = result
             self.preview_data = preview
             self.update_preview()
+            self.upload_items = {item["submission_id"]: item for item in uploads}
+            rows(self.uploads, [(item["submission_id"], [self.student_class_label(item),
+                 item["worksheet_title"], f"{item['status'].title()} · Identity needed" if item["identity_pending"]
+                 else item["status"].title()]) for item in uploads])
+            self.update_upload_selection()
             self.history.blockSignals(True)
             rows(self.history, [(b["id"], [b["selected_date"], f"{b['evaluated_count']}/{b['total_count']}",
                                             b["failed_count"], b["status"]]) for b in batches])
@@ -409,11 +457,13 @@ class AdminPage(QWidget):
                 self.fetch_batch(batches[idx]["id"])
             elif not self.running:
                 self.current_batch_id = None
+                self.current_batch_date = None
                 self.batch_status.setText("No batches for this date")
                 self.batch_progress.setRange(0, 1)
                 self.batch_progress.setValue(0)
                 rows(self.items, [])
                 self.resume.setEnabled(False)
+                self.update_batch_selection()
 
         self.app.submit(fetch, apply)
 
@@ -432,9 +482,39 @@ class AdminPage(QWidget):
                             for w in worksheets])
         missing = sum(w["worksheet_id"] not in ready and w["worksheet_id"] != "UNIDENTIFIED" for w in worksheets)
         unidentified = any(w["worksheet_id"] == "UNIDENTIFIED" for w in worksheets)
-        self.preview_note.setText(f"{missing} key(s) missing. Affected copies will be skipped." if missing
-                                  else "Worksheet headings will be identified when the batch starts." if unidentified else "")
-        self.start.setEnabled(not self.running and data.get("pending_count", 0) > 0)
+        notes = []
+        if missing:
+            notes.append(f"{missing} key(s) missing. Affected copies will be skipped.")
+        elif unidentified:
+            notes.append("Worksheet headings will be identified when the batch starts.")
+        other_dates = [entry for entry in data.get("pending_dates", []) if entry["submission_date"] != self.selected_date()]
+        self.pending_date_button.setVisible(bool(other_dates))
+        if other_dates:
+            self.next_pending_date = other_dates[0]["submission_date"]
+            total = sum(entry["pending_count"] for entry in other_dates)
+            notes.append(f"{total} pending on other submission dates.")
+            date_text = QDate.fromString(self.next_pending_date, "yyyy-MM-dd").toString("dd MMM")
+            self.pending_date_button.setText(f"View pending for {date_text}")
+        self.preview_note.setText("\n".join(notes))
+        self.start.setEnabled(not self.running and not self.retrying and data.get("pending_count", 0) > 0)
+
+    def go_to_pending_date(self):
+        if not self.running and getattr(self, "next_pending_date", None):
+            self.date.setDate(QDate.fromString(self.next_pending_date, "yyyy-MM-dd"))
+
+    def open_evaluation_log(self):
+        if EVALUATION_LOG_PATH.is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(EVALUATION_LOG_PATH)))
+        else:
+            self.app.notify("No evaluation log has been recorded yet.")
+
+    def show_run_error(self, event, message):
+        record_evaluation_event(event, batch_id=self.current_batch_id, detail=message,
+                                selected_date=self.selected_date())
+        self.run_error.setText(str(message)[:220] + ("…" if len(str(message)) > 220 else ""))
+        self.run_error.setToolTip(str(message))
+        self.run_error.show()
+        self.app.notify(str(message))
 
     def attach_key(self):
         wid = selected(self.preview)
@@ -458,25 +538,116 @@ class AdminPage(QWidget):
     def set_batch(self, result):
         batch, items = result["batch"], result["items"]
         self.current_batch_id = batch["id"]
+        self.current_batch_date = batch.get("selected_date", self.selected_date())
         self.batch_items = {item["submission_id"]: item for item in items}
         evaluated = sum(i["state"] == "EVALUATED" for i in items)
         failed = sum(i["state"] == "FAILED" for i in items)
         self.batch_status.setText(f"{evaluated}/{len(items)} evaluated · {failed} failed · {batch['status'].title()}")
         self.batch_progress.setRange(0, max(1, len(items)))
         self.batch_progress.setValue(evaluated + failed)
-        rows(self.items, [(i["submission_id"], [f"{i['student_name']} / {i['class_name']}", i["worksheet_title"],
-                                               i["state"].title() if i["state"] != "QUEUED" or not i["attempts"] else "Claimed / grading",
+        rows(self.items, [(i["submission_id"], [self.student_class_label(i), i["worksheet_title"],
+                                               self.batch_item_progress(i),
                                                f"{i['ai_score']:g}/{i['max_score']:g}" if i.get("ai_score") is not None else "—"])
                           for i in items])
         self.resume.setEnabled(not self.running and batch["status"] == "RUNNING")
+        self.update_batch_selection()
+
+    def batch_item_progress(self, item):
+        if item["state"] == "FAILED":
+            current = item.get("submission_status")
+            if current == "PENDING" or (current in (None, "FAILED") and
+                                        (self.current_batch_id, item["submission_id"]) in self.requeued_items):
+                return "Requeued"
+            if current == "QUEUED":
+                return "Retry queued"
+            if current == "EVALUATED":
+                return "Evaluated on retry"
+        if item["state"] == "QUEUED" and item["attempts"]:
+            return "Claimed / grading"
+        return item["state"].title()
+
+    def update_batch_selection(self):
+        item = self.batch_items.get(selected(self.items))
+        self.edit_batch_identity.setEnabled(bool(item and item.get("guest")))
+        failed = bool(item and item["state"] == "FAILED")
+        progress = self.batch_item_progress(item) if item else ""
+        self.retry_button.setEnabled(progress == "Failed" and not self.running and not self.retrying)
+        self.failure_detail.setVisible(failed)
+        if failed:
+            if progress == "Requeued":
+                reason = f"Requeued for {self.current_batch_date}. Start a new batch for this date."
+            elif progress == "Retry queued":
+                reason = "This submission is already queued in a retry batch."
+            elif progress == "Evaluated on retry":
+                reason = "The retry successfully evaluated this submission. Open its evaluation to review it."
+            else:
+                reason = item.get("error") or item.get("failure_code") or "Unknown failure"
+            self.failure_detail.setText(reason[:220] + ("…" if len(reason) > 220 else ""))
+            self.failure_detail.setToolTip(reason)
+
+    def update_upload_selection(self):
+        item = self.upload_items.get(selected(self.uploads))
+        self.edit_upload.setEnabled(bool(item and item.get("guest")))
+
+    def student_class_label(self, item):
+        class_name = item["class_name"]
+        if item.get("pending_class_name"):
+            class_name = f"{item['pending_class_name']} (correction queued)"
+        return f"{item['student_name']} / {class_name}"
+
+    def edit_uploaded_identity(self, *_):
+        self.open_identity_editor(self.upload_items.get(selected(self.uploads)))
+
+    def edit_selected_batch_identity(self):
+        self.open_identity_editor(self.batch_items.get(selected(self.items)))
+
+    def open_identity_editor(self, item):
+        if not item or not item.get("guest"):
+            return
+        dialog = SubmissionIdentityDialog(self.app, self, item["submission_id"])
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.app.notify("Student details saved. Class correction will apply after evaluation." if
+                            dialog.detail.get("pending_class_id") else "Student details saved.")
+            self.refresh()
+
+    def retry_failed_submission(self):
+        item = self.batch_items.get(selected(self.items))
+        if self.running or self.retrying or not item or self.batch_item_progress(item) != "Failed":
+            return
+        sid = item["submission_id"]
+        original_batch = self.current_batch_id
+        original_date = self.current_batch_date or self.selected_date()
+        self.retrying = True
+        self.start.setEnabled(False)
+        self.update_batch_selection()
+
+        def done(_):
+            self.requeued_items.add((original_batch, sid))
+            record_evaluation_event("submission_requeued", batch_id=original_batch, submission_id=sid,
+                                    submission_date=original_date)
+            self.app.notify(f"Submission returned to pending for {original_date}. Click Start batch.")
+            self.batch_tabs.setCurrentIndex(0)
+            if self.selected_date() != original_date:
+                self.date.setDate(QDate.fromString(original_date, "yyyy-MM-dd"))
+            else:
+                self.refresh()
+
+        def finished():
+            self.retrying = False
+            self.update_batch_selection()
+            self.update_preview()
+
+        self.app.submit(lambda: self.app.client.request("POST", f"/admin/submissions/{sid}/retry"),
+                        done, lambda message: self.show_run_error("retry_failed", message), finished)
 
     def start_batch(self):
-        if self.running:
+        if self.running or self.retrying:
             return
         date_value = self.selected_date()
         if self.start_request is None or self.start_request[0] != date_value:
             self.start_request = (date_value, uuid4().hex)
         key = self.start_request[1]
+        self.run_error.hide()
         self.start.setEnabled(False)
         self.batch_status.setText("Creating batch…")
 
@@ -491,7 +662,7 @@ class AdminPage(QWidget):
                 self.refresh()
 
         def failed(message):
-            self.app.notify(message)
+            self.show_run_error("batch_creation_failed", message)
             self.update_preview()
 
         self.app.submit(lambda: self.app.client.request("POST", "/admin/batches",
@@ -500,9 +671,11 @@ class AdminPage(QWidget):
 
     def run_selected(self):
         bid = self.current_batch_id
-        if self.running or not bid:
+        if self.running or self.retrying or not bid:
             return
         self.running = True
+        self.run_error.hide()
+        self.update_batch_selection()
         self.job_dir = ROOT / "output" / "desktop-batches" / bid
         self.job_dir.mkdir(parents=True, exist_ok=True)
         self.resume.setEnabled(False)
@@ -528,7 +701,7 @@ class AdminPage(QWidget):
             self.refresh()
 
         self.app.submit(lambda: run_api_batch(client, bid, registry, self.job_dir, workers=2),
-                        done, self.app.notify, finished)
+                        done, lambda message: self.show_run_error("desktop_batch_failed", message), finished)
 
     def pause_batch(self):
         if self.running:
@@ -810,6 +983,8 @@ class ReviewPage(QWidget):
         had_scope = self.feedback_scope.count() > 0
         prior_scope = self.feedback_scope.currentData()
         self.detail = detail
+        self.metadata["student_name"] = detail.get("student_name", self.metadata.get("student_name", "Student"))
+        self.subtitle.setText(f"{self.metadata['student_name']} · {detail.get('subject', '')}")
         self.title.setText(detail["worksheet_title"])
         self.status.setText("Published" if detail["approval_status"] == "APPROVED" else "Pending teacher approval")
         self.status.setProperty("state", "approved" if detail["approval_status"] == "APPROVED" else "pending")

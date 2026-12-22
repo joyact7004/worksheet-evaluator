@@ -4,10 +4,12 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -21,10 +23,35 @@ KEY_SKILL = ROOT / "skills" / "key-parser" / "SKILL.md"
 KEY_SCHEMA = KEY_SKILL.parent / "references" / "answer_key.schema.json"
 
 
+def resolve_local_tool(name):
+    executable = shutil.which(name + ".exe") or shutil.which(name)
+    if executable:
+        return executable
+    if sys.platform == "win32":
+        packages = {
+            "codex": ("OpenAI.Codex", Path("app/resources/codex.exe")),
+            "pdftoppm": ("OpenAI.CodexPrimaryRuntime.*", Path("dependencies/native/poppler/Library/bin/pdftoppm.exe")),
+        }
+        package, relative_path = packages[name]
+        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        try:
+            result = subprocess.run(
+                [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+                 f"Get-AppxPackage -Name '{package}' | Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation"],
+                capture_output=True, text=True, timeout=15, check=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            for location in result.stdout.splitlines():
+                candidate = Path(location.strip()) / relative_path
+                if candidate.is_file():
+                    return str(candidate)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    raise RuntimeError(f"{name} is unavailable. Install it or add its executable directory to PATH.")
+
+
 def run_codex(prompt, images, working_dir, output, timeout, schema=None):
-    cli = shutil.which("codex.exe") or shutil.which("codex")
-    if not cli:
-        raise RuntimeError("Codex CLI is not on PATH.")
+    cli = resolve_local_tool("codex")
     command = [
         cli, "exec", "--json", "--ephemeral", "--ignore-user-config",
         "--no-subagents", "--skip-git-repo-check", "--sandbox", "read-only",
@@ -57,7 +84,7 @@ def prepare_key(pdf, cache_root):
             render_dir = Path(work) / "pages"
             render_dir.mkdir()
             subprocess.run(
-                ["pdftoppm", "-r", "150", "-png", str(pdf), str(render_dir / "key")],
+                [resolve_local_tool("pdftoppm"), "-r", "150", "-png", str(pdf), str(render_dir / "key")],
                 capture_output=True, check=True,
             )
             if not list(render_dir.glob("key-*.png")):

@@ -63,7 +63,7 @@ class SubmissionRequest(StrictModel):
     worksheet_id: str = Field(min_length=1, max_length=200)
     subject: str = Field(min_length=1, max_length=200)
     worksheet_title: str = Field(min_length=1, max_length=300)
-    pages: list[PageRequest] = Field(min_length=1, max_length=10)
+    pages: list[PageRequest] = Field(min_length=1)
 
 
 class GuestPage(StrictModel):
@@ -72,10 +72,10 @@ class GuestPage(StrictModel):
 
 
 class GuestSubmission(StrictModel):
-    center_id: str = Field(min_length=1, max_length=100)
-    class_id: str = Field(min_length=1, max_length=100)
-    student_name: str = Field(min_length=1, max_length=150)
-    pages: list[GuestPage] = Field(min_length=1, max_length=2)
+    center_id: str | None = Field(default=None, min_length=1, max_length=100)
+    class_id: str | None = Field(default=None, min_length=1, max_length=100)
+    student_name: str | None = Field(default=None, min_length=1, max_length=150)
+    pages: list[GuestPage] = Field(min_length=1)
 
 
 class BatchRequest(StrictModel):
@@ -92,9 +92,34 @@ class LeaseRequest(StrictModel):
 
 
 class IdentificationRequest(LeaseRequest):
-    worksheet_id: str = Field(min_length=1, max_length=200)
-    subject: str = Field(min_length=1, max_length=200)
-    worksheet_title: str = Field(min_length=1, max_length=300)
+    worksheet_id: str | None = Field(default=None, min_length=1, max_length=200)
+    subject: str | None = Field(default=None, min_length=1, max_length=200)
+    worksheet_title: str | None = Field(default=None, min_length=1, max_length=300)
+    student_name: str | None = Field(default=None, max_length=150)
+    class_label: str | None = Field(default=None, max_length=150)
+    section: str | None = Field(default=None, max_length=80)
+
+    @model_validator(mode="after")
+    def check_worksheet_fields(self):
+        fields = (self.worksheet_id, self.subject, self.worksheet_title)
+        if any(field is not None for field in fields) and not all(fields):
+            raise ValueError("Worksheet ID, subject and title must be provided together")
+        return self
+
+
+class SubmissionIdentityUpdate(StrictModel):
+    student_name: str | None = Field(default=None, min_length=1, max_length=150)
+    class_id: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def clean(self):
+        if self.student_name is not None:
+            self.student_name = " ".join(self.student_name.split())
+            if not self.student_name:
+                raise ValueError("Enter a student name")
+        if self.student_name is None and self.class_id is None:
+            raise ValueError("Enter a name or select a class")
+        return self
 
 
 class FailureRequest(LeaseRequest):
