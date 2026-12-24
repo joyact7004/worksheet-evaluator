@@ -249,6 +249,38 @@ class BackendWorkflowTests(unittest.TestCase):
         self.assertEqual(self.client.put(path, headers=admin, json={'class_ids': []}).status_code, 200)
         self.assertEqual(self.client.get('/classes', headers=new_teacher).json(), [])
 
+    def test_admin_can_edit_and_delete_teacher_accounts(self):
+        admin, other_teacher = self.login('admin'), self.login('other-teacher')
+        create = {'name': 'Trial Teacher', 'username': 'trial.teacher', 'password': 'initial-password-123', 'class_ids': ['a']}
+        response = self.client.post('/admin/teachers', headers=admin, json=create)
+        self.assertEqual(response.status_code, 201, response.text)
+        teacher_id = response.json()['id']
+        path = f'/admin/teachers/{teacher_id}'
+        self.assertEqual(self.client.post('/admin/teachers', headers=admin, json=create).status_code, 409)
+        payload = {'name': 'Updated Teacher', 'username': 'updated.teacher', 'password': 'updated-password-123'}
+        self.assertEqual(self.client.put(path, headers=other_teacher, json=payload).status_code, 403)
+        self.assertEqual(self.client.delete(path, headers=other_teacher).status_code, 403)
+        self.assertEqual(self.client.delete('/admin/teachers/admin', headers=admin).status_code, 404)
+        credentials = {'username': create['username'], 'password': create['password']}
+        with TestClient(self.app, base_url='https://testserver') as browser:
+            self.assertEqual(browser.post('/teacher/web/login', json=credentials).status_code, 204)
+            self.assertEqual(self.client.put(path, headers=admin, json=payload).status_code, 200)
+            self.assertEqual(browser.get('/teacher/web/queue').status_code, 401)
+            self.assertEqual(browser.post('/teacher/web/login', json=credentials).status_code, 401)
+            self.assertEqual(browser.post('/teacher/web/login', json={
+                'username': payload['username'], 'password': payload['password'],
+            }).status_code, 204)
+            row = next(t for t in self.client.get('/admin/teachers', headers=admin).json() if t['id'] == teacher_id)
+            self.assertEqual((row['name'], row['username'], row['class_ids']), ('Updated Teacher', 'updated.teacher', ['a']))
+            self.assertEqual(self.client.delete(path, headers=admin).status_code, 204)
+            self.assertEqual(self.client.delete(path, headers=admin).status_code, 204)
+            self.assertEqual(browser.get('/teacher/web/queue').status_code, 401)
+            self.assertEqual(browser.post('/teacher/web/login', json={
+                'username': payload['username'], 'password': payload['password'],
+            }).status_code, 401)
+        self.assertNotIn(teacher_id, [t['id'] for t in self.client.get('/admin/teachers', headers=admin).json()])
+        self.assertEqual(self.client.put(path, headers=admin, json=payload).status_code, 404)
+
     def test_html_report_requires_approval_and_escapes_content(self):
         from desktop.report import render_report
         detail = {'approval_status': 'PENDING_REVIEW'}
@@ -557,6 +589,9 @@ class BackendWorkflowTests(unittest.TestCase):
             self.assertEqual(student_result["questions"][0]["feedback_source"], "teacher")
             self.assertEqual(browser.post("/teacher/web/logout", json={}).status_code, 204)
             self.assertEqual(browser.get(page_path + "/report").status_code, 401)
+        self.assertEqual(self.client.delete('/admin/teachers/teacher', headers=admin).status_code, 204)
+        self.assertEqual(self.client.get(new_report, headers=student).json(), student_result)
+        self.assertEqual(self.client.get(f'/teacher/evaluations/{new_eid}', headers=teacher).status_code, 401)
 
 
 if __name__ == "__main__":

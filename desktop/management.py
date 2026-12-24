@@ -1,5 +1,6 @@
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QLineEdit, QListWidget, QTabWidget
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QLineEdit, QListWidget, QMessageBox, QTabWidget
+from backend.models import clean_username
 from .widgets import button, card, label, table, rows, selected
 
 
@@ -8,6 +9,8 @@ class ManagementPage(QWidget):
         super().__init__()
         self.app = app
         self.classes, self.teachers = [], []
+        self.editing_teacher = None
+        self.teacher_busy = False
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.addWidget(label('Classes & teachers', 'title'))
@@ -42,15 +45,20 @@ class ManagementPage(QWidget):
         box = QVBoxLayout(teacher)
         box.setContentsMargins(14, 14, 14, 14)
         box.setSpacing(12)
-        create_card, create_box = card('Add teacher')
+        create_card, create_box = card('Teacher account')
         form = QHBoxLayout()
         self.name = QLineEdit(); self.name.setPlaceholderText('Teacher name')
+        self.name.setMaxLength(150)
         self.username = QLineEdit(); self.username.setPlaceholderText('e.g. priya.sharma')
         self.username.setMaxLength(64)
         self.password = QLineEdit(); self.password.setPlaceholderText('Password (12+ characters)')
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setMaxLength(1024)
         self.add_teacher = button('Create teacher', True)
-        self.add_teacher.clicked.connect(self.create_teacher)
+        self.add_teacher.clicked.connect(self.save_teacher)
+        self.cancel_edit = button('Cancel edit')
+        self.cancel_edit.clicked.connect(self.reset_teacher_form)
+        self.cancel_edit.hide()
         for text, item in (('Teacher name', self.name), ('Username', self.username), ('Password', self.password)):
             field = QVBoxLayout()
             field.setSpacing(4)
@@ -58,23 +66,33 @@ class ManagementPage(QWidget):
             field.addWidget(item)
             form.addLayout(field, 1)
         form.addWidget(self.add_teacher, alignment=Qt.AlignmentFlag.AlignBottom)
+        form.addWidget(self.cancel_edit, alignment=Qt.AlignmentFlag.AlignBottom)
         create_box.addLayout(form)
-        create_box.addWidget(label('Create the teacher, then assign their class sections and subjects below.', 'muted'))
+        self.account_help = label('Choose a username and a password of at least 12 characters.', 'muted', True)
+        self.teacher_status = label('', 'muted', True)
+        self.teacher_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.teacher_status.hide()
+        create_box.addWidget(self.account_help)
+        create_box.addWidget(self.teacher_status)
         box.addWidget(create_card)
         split = QHBoxLayout()
         teacher_card, teacher_box = card('Teachers')
         self.teacher_table = table(['Teacher', 'Sign-in', 'Assignments'])
         self.teacher_table.itemSelectionChanged.connect(self.show_assignments)
         teacher_box.addWidget(self.teacher_table)
+        account_actions = QHBoxLayout()
+        self.edit_teacher = button('Edit teacher')
+        self.edit_teacher.clicked.connect(self.begin_teacher_edit)
+        self.delete_teacher = button('Delete teacher')
+        self.delete_teacher.clicked.connect(self.confirm_teacher_delete)
+        account_actions.addWidget(self.edit_teacher)
+        account_actions.addWidget(self.delete_teacher)
+        account_actions.addStretch()
+        teacher_box.addLayout(account_actions)
         split.addWidget(teacher_card, 2)
         assignment_card, right = card('Teacher assignments')
         self.assignment_help = label('Select a teacher to manage their assignments.', 'muted', True)
         right.addWidget(self.assignment_help)
-        right.addWidget(label('Web username'))
-        self.edit_username = QLineEdit()
-        self.edit_username.setMaxLength(64)
-        self.edit_username.setPlaceholderText('Assign a username')
-        right.addWidget(self.edit_username)
         right.addWidget(label('Class and section'))
         self.assignment_class = QComboBox()
         right.addWidget(self.assignment_class)
@@ -100,8 +118,9 @@ class ManagementPage(QWidget):
         split.addWidget(assignment_card, 1)
         box.addLayout(split, 1)
         tabs.addTab(teacher, 'Teachers && assignments')
+        self.set_teacher_controls()
 
-    def refresh(self):
+    def refresh(self, select_teacher_id=None):
         client = self.app.client
         def fetch():
             return client.request('GET', '/classes'), client.request('GET', '/admin/teachers')
@@ -113,8 +132,13 @@ class ManagementPage(QWidget):
                 self.assignment_class.addItem(classroom['name'], classroom['id'])
             rows(self.teacher_table, [(t['id'], [t['name'], t.get('username') or t.get('email'),
                                                  len(t.get('assignments', t['class_ids']))]) for t in self.teachers])
+            if select_teacher_id:
+                for index, teacher in enumerate(self.teachers):
+                    if teacher['id'] == select_teacher_id:
+                        self.teacher_table.selectRow(index)
+                        break
             self.show_assignments()
-        self.app.submit(fetch, apply)
+        self.app.submit(fetch, apply, error=lambda message: self.set_teacher_status(f'Could not load teachers. {message}', error=True))
 
     def create_class(self):
         payload = {'class_name': self.class_name.text().strip(), 'section': self.section.text().strip()}
@@ -127,34 +151,136 @@ class ManagementPage(QWidget):
         self.app.submit(lambda: self.app.client.request('POST', '/admin/classes', json=payload), done,
                         finished=lambda: self.add_class.setEnabled(True))
 
-    def create_teacher(self):
-        payload = {'name': self.name.text().strip(), 'username': self.username.text().strip(), 'password': self.password.text()}
-        if not payload['name'] or not payload['username'] or len(payload['password']) < 12:
-            self.app.notify('Enter name, username and a password of at least 12 characters.'); return
-        self.add_teacher.setEnabled(False)
+    def selected_teacher(self):
+        teacher_id = selected(self.teacher_table)
+        return next((teacher for teacher in self.teachers if teacher['id'] == teacher_id), None)
+
+    def set_teacher_status(self, message, *, error=False):
+        self.teacher_status.setStyleSheet('color: #A03838' if error else '')
+        self.teacher_status.setText(message)
+        self.teacher_status.setVisible(bool(message))
+
+    def set_teacher_controls(self):
+        editing = self.editing_teacher is not None
+        can_select = not self.teacher_busy and not editing
+        has_selection = can_select and self.selected_teacher() is not None
+        self.teacher_table.setEnabled(can_select)
+        for widget in (self.edit_teacher, self.delete_teacher, self.assignment_class, self.assignment_subject,
+                       self.add_assignment, self.remove_assignment, self.save_assignments):
+            widget.setEnabled(has_selection)
+        for widget in (self.name, self.username, self.password, self.add_teacher, self.cancel_edit):
+            widget.setEnabled(not self.teacher_busy)
+
+    def reset_teacher_form(self):
+        self.editing_teacher = None
+        self.name.clear()
+        self.username.clear()
+        self.password.clear()
+        self.password.setPlaceholderText('Password (12+ characters)')
+        self.add_teacher.setText('Create teacher')
+        self.cancel_edit.hide()
+        self.account_help.setText('Choose a username and a password of at least 12 characters.')
+        self.set_teacher_status('')
+        self.set_teacher_controls()
+
+    def begin_teacher_edit(self):
+        teacher = self.selected_teacher()
+        if teacher is None:
+            return
+        self.editing_teacher = teacher['id']
+        self.name.setText(teacher['name'])
+        self.username.setText(teacher.get('username') or '')
+        self.password.clear()
+        self.password.setPlaceholderText('Leave blank to keep password')
+        self.add_teacher.setText('Save teacher')
+        self.cancel_edit.show()
+        self.account_help.setText('Editing the selected account. A new password signs the teacher out of their current sessions.')
+        self.set_teacher_status('')
+        self.set_teacher_controls()
+        self.name.setFocus()
+
+    def save_teacher(self):
+        if self.teacher_busy:
+            return
+        teacher_id = self.editing_teacher
+        name, username, password = self.name.text().strip(), self.username.text().strip(), self.password.text()
+        if not name or (not teacher_id and not username):
+            self.set_teacher_status('Enter the teacher name and username.', error=True)
+            return
+        if username:
+            try:
+                username = clean_username(username)
+            except ValueError as exc:
+                self.set_teacher_status(str(exc), error=True)
+                return
+        if (password or not teacher_id) and len(password) < 12:
+            self.set_teacher_status('Enter a password of at least 12 characters.', error=True)
+            return
+        payload = {'name': name}
+        if username:
+            payload['username'] = username
+        if password:
+            payload['password'] = password
+
         def done(result):
-            self.name.clear(); self.username.clear(); self.password.clear()
-            self.app.notify('Teacher created. Select them to assign class sections and subjects.'); self.refresh()
-        self.app.submit(lambda: self.app.client.request('POST', '/admin/teachers', json=payload), done,
-                        finished=lambda: self.add_teacher.setEnabled(True))
+            self.reset_teacher_form()
+            self.set_teacher_status('Teacher updated.' if teacher_id else 'Teacher created. Assign a class and subject below.')
+            self.refresh(select_teacher_id=result['id'])
+
+        method, path = ('PUT', f'/admin/teachers/{teacher_id}') if teacher_id else ('POST', '/admin/teachers')
+        self.teacher_action(method, path, 'Saving teacher…' if teacher_id else 'Creating teacher…', done, json=payload)
+
+    def confirm_teacher_delete(self):
+        teacher = self.selected_teacher()
+        if teacher is None:
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle('Delete teacher')
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"Delete {teacher['name']}? Their sign-in and assignments will be removed. Past reviews will be kept.")
+        dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if dialog.exec() != QMessageBox.StandardButton.Yes:
+            return
+
+        def done(_):
+            self.set_teacher_status('Teacher deleted. Past reviews are still available.')
+            self.refresh()
+
+        self.teacher_action('DELETE', f"/admin/teachers/{teacher['id']}", 'Deleting teacher…', done)
+
+    def teacher_action(self, method, path, progress, done, **kwargs):
+        self.teacher_busy = True
+        self.set_teacher_status(progress)
+        self.set_teacher_controls()
+
+        def failed(message):
+            if ('Extra inputs are not permitted' in message and method == 'POST') or 'HTTP 405' in message:
+                message = 'The connected backend may be out of date. Check that the latest version is deployed.'
+            elif 'ReadTimeout' in message:
+                message = 'The server took too long to respond. Refresh the teacher list before trying again.'
+            self.set_teacher_status(f'Could not complete the action. {message}', error=True)
+
+        def finished():
+            self.teacher_busy = False
+            self.set_teacher_controls()
+
+        client = self.app.client
+        self.app.submit(lambda: client.request(method, path, timeout=90, **kwargs), done, error=failed, finished=finished)
 
     def show_assignments(self):
-        teacher_id = selected(self.teacher_table)
-        teacher = next((t for t in self.teachers if t['id'] == teacher_id), None)
+        teacher = self.selected_teacher()
         self.assignment_help.setText(f"Manage assignments for {teacher['name']}." if teacher else 'Select a teacher to manage their assignments.')
-        self.edit_username.setText((teacher.get('username') or '') if teacher else '')
         self.assignment_subject.clear()
         self.draft_assignments = list(teacher.get('assignments', []) if teacher else [])
-        for widget in (self.edit_username, self.assignment_class, self.assignment_subject,
-                       self.add_assignment, self.remove_assignment, self.save_assignments):
-            widget.setEnabled(teacher is not None)
+        self.set_teacher_controls()
         self.render_assignments()
 
     def render_assignments(self):
         names = {item['id']: item['name'] for item in self.classes}
         self.assignment_list.clear()
         for assignment in self.draft_assignments:
-            classroom = names[assignment['class_id']]
+            classroom = names.get(assignment['class_id'], assignment['class_id'])
             self.assignment_list.addItem(f"{classroom} · {assignment['subject'] or 'All subjects'}")
 
     def add_class_subject(self):
@@ -183,11 +309,7 @@ class ManagementPage(QWidget):
         if not teacher_id:
             return
         payload = {'assignments': list(self.draft_assignments)}
-        username = self.edit_username.text().strip()
-        if username:
-            payload['username'] = username
-        self.save_assignments.setEnabled(False)
-        def done(result):
-            self.app.notify('Teacher assignments saved.'); self.refresh()
-        self.app.submit(lambda: self.app.client.request('PUT', f'/admin/teachers/{teacher_id}/assignments', json=payload),
-                        done, finished=lambda: self.save_assignments.setEnabled(bool(selected(self.teacher_table))))
+        def done(_):
+            self.set_teacher_status('Teacher assignments saved.')
+            self.refresh(select_teacher_id=teacher_id)
+        self.teacher_action('PUT', f'/admin/teachers/{teacher_id}/assignments', 'Saving assignments…', done, json=payload)

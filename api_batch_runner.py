@@ -81,8 +81,12 @@ class BackendClient:
         if response.is_error:
             try:
                 detail = response.json().get("detail", "")
-            except ValueError:
+            except (ValueError, AttributeError):
                 detail = ""
+            if isinstance(detail, list):
+                detail = ". ".join(
+                    str(item.get("msg", "Invalid input")) for item in detail if isinstance(item, dict)
+                )
             raise ApiError(f"{method} {path}: HTTP {response.status_code} {detail}")
         return response.json() if response.content else None
 

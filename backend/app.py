@@ -24,7 +24,7 @@ from .db import Database
 from .models import (
     ApproveRequest, BatchRequest, ClaimRequest, EvaluationRequest, FailureRequest,
     KeyRequest, LeaseRequest, Login, OverrideRequest, ParsedKey, SubmissionRequest, GuestSubmission, IdentificationRequest,
-    ClassroomCreate, TeacherCreate, TeacherAssignments, TeacherProfileUpdate, TeacherWebLogin,
+    ClassroomCreate, TeacherCreate, TeacherAccountUpdate, TeacherAssignments, TeacherProfileUpdate, TeacherWebLogin,
     QuestionReviewRequest, ImprovementFeedbackRequest, GuidanceSnapshotRequest, WebPublishRequest,
     SubmissionIdentityUpdate,
 )
@@ -429,11 +429,12 @@ def create_app(settings=None):
         identifier = identifier.strip().lower()
         with database.connect(write=True) as conn:
             sql = """SELECT u.id,u.role,u.password_hash FROM users u
-                     LEFT JOIN teacher_usernames t ON t.user_id=u.id
-                     WHERE (u.email=? OR t.username=?) AND u.active=1"""
+                     WHERE u.active=1 AND (u.email=? OR EXISTS (
+                         SELECT 1 FROM teacher_usernames t WHERE t.user_id=u.id AND t.username=?
+                     ))"""
             if teacher_only:
                 sql += " AND u.role='TEACHER'"
-            user = conn.execute(sql, (identifier, identifier)).fetchone()
+            user = conn.lock_row(sql, (identifier, identifier)).fetchone()
             if user is None or not verify_password(password, user["password_hash"]):
                 raise HTTPException(401, "Invalid sign-in details")
             token = secrets.token_urlsafe(48)
@@ -536,6 +537,29 @@ def create_app(settings=None):
     def lock_teacher(conn, teacher_id, center_id):
         get_or_404(conn.lock_row("SELECT id FROM users WHERE id=? AND center_id=? AND role='TEACHER' AND active=1",
                                  (teacher_id, center_id)).fetchone(), "Teacher not found")
+
+    @app.put("/admin/teachers/{teacher_id}")
+    def edit_teacher(teacher_id: str, body: TeacherAccountUpdate, user=Depends(admin)):
+        password_hash = hash_password(body.password) if body.password is not None else None
+        with database.connect(write=True) as conn:
+            lock_teacher(conn, teacher_id, user["center_id"])
+            if body.username is not None:
+                set_teacher_username(conn, teacher_id, body.username)
+            conn.execute("UPDATE users SET name=?, password_hash=COALESCE(?,password_hash) WHERE id=?",
+                         (body.name, password_hash, teacher_id))
+            if password_hash is not None:
+                conn.execute("DELETE FROM sessions WHERE user_id=?", (teacher_id,))
+        return {"id": teacher_id, "name": body.name}
+
+    @app.delete("/admin/teachers/{teacher_id}", status_code=204)
+    def delete_teacher(teacher_id: str, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            get_or_404(conn.lock_row("SELECT id FROM users WHERE id=? AND center_id=? AND role='TEACHER'",
+                                     (teacher_id, user["center_id"])).fetchone(), "Teacher not found")
+            conn.execute("UPDATE users SET active=0 WHERE id=?", (teacher_id,))
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (teacher_id,))
+            conn.execute("DELETE FROM class_memberships WHERE user_id=?", (teacher_id,))
+            conn.execute("DELETE FROM teacher_usernames WHERE user_id=?", (teacher_id,))
 
     @app.put("/admin/teachers/{teacher_id}/assignments")
     def update_teacher_profile(teacher_id: str, body: TeacherProfileUpdate, user=Depends(admin)):

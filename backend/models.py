@@ -93,6 +93,21 @@ class TeacherCreate(StrictModel):
         return self
 
 
+class TeacherAccountUpdate(StrictModel):
+    name: str = Field(min_length=1, max_length=150)
+    username: str | None = Field(default=None, max_length=64)
+    password: str | None = Field(default=None, min_length=12, max_length=1024)
+
+    @model_validator(mode="after")
+    def clean(self):
+        self.name = " ".join(self.name.split())
+        if not self.name:
+            raise ValueError("Enter a teacher name")
+        if self.username is not None:
+            self.username = clean_username(self.username)
+        return self
+
+
 class TeacherAssignments(StrictModel):
     class_ids: list[str] = Field(max_length=500)
 
