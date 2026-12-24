@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -124,9 +125,15 @@ class GCSStorage:
         from google.cloud import storage
 
         self.settings = settings
-        credentials, detected_project = google.auth.default(
-            scopes=["https://www.googleapis.com/auth/devstorage.read_write"]
-        )
+        scopes = ["https://www.googleapis.com/auth/devstorage.read_write"]
+        credentials_json = os.getenv("GCS_SERVICE_ACCOUNT_JSON")
+        if credentials_json:
+            from google.oauth2.service_account import Credentials
+
+            credentials = Credentials.from_service_account_info(json.loads(credentials_json), scopes=scopes)
+            detected_project = credentials.project_id
+        else:
+            credentials, detected_project = google.auth.default(scopes=scopes)
         if not isinstance(credentials, Signing):
             raise ValueError("GCS signed URLs require signing-capable credentials. Configure a service account.")
         self.client = storage.Client(project=settings.gcs_project or detected_project, credentials=credentials)

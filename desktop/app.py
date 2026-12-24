@@ -403,7 +403,10 @@ class AdminPage(QWidget):
                 self.app.notify("Enter a backend URL reachable from the phone.")
                 return
         from urllib.parse import quote
-        address = f"{parsed.scheme}://{host}:{parsed.port or 8000}/upload?center={quote(self.app.user['center_id'])}"
+        authority = f"[{host}]" if ":" in host else host
+        if parsed.port is not None:
+            authority += f":{parsed.port}"
+        address = f"{parsed.scheme}://{authority}/upload?center={quote(self.app.user['center_id'], safe='')}"
         dialog = QDialog(self)
         dialog.setWindowTitle("Student upload QR")
         layout = QVBoxLayout(dialog)

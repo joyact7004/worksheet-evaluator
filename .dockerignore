@@ -1,0 +1,8 @@
+# Only the API, its HTML upload page, and backend Python dependencies are needed.
+**
+!Dockerfile
+!requirements-backend.txt
+!backend/
+!backend/*.py
+!backend/*.sql
+!backend/*.html

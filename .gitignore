@@ -13,3 +13,8 @@ secrets/
 *service-account*.json
 *firebase-adminsdk*.json
 *.pem
+.dev.vars
+.dev.vars.*
+.wrangler/
+.cloudflare/
+node_modules/
