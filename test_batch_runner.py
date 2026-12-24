@@ -5,10 +5,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import batch_runner as batch
 import api_batch_runner as api_batch
+from batch_telemetry import BatchTelemetry, TRACE_FILE, track
+from grade_worksheet import run_codex
 
 
 KEY = {
@@ -56,7 +58,7 @@ class BatchRunnerTests(unittest.TestCase):
         return self.db.execute("SELECT * FROM submissions WHERE submission_id=?", (sid,)).fetchone()
 
     def prepare(self):
-        def write_key(_pages, output, _timeout):
+        def write_key(_pages, output, _timeout, **_):
             (output / "normalized-key.json").write_text(json.dumps(KEY), encoding="utf-8")
             return KEY
 
@@ -170,6 +172,39 @@ class BatchRunnerTests(unittest.TestCase):
         result["items"][0]["awarded_marks"] = 0
         result["items"][0]["student_answer"] = "T"
         batch.validate_scores(result, key)
+
+    def test_model_selection_and_usage_survive_a_failed_call_and_resume(self):
+        trace = BatchTelemetry(self.root / TRACE_FILE)
+        self.assertEqual(trace.prepare("test-model"), "test-model")
+        output = self.root / "transcript.txt"
+        started = []
+
+        def fake_codex(command, stdout, **_):
+            started.append(command[command.index("--model") + 1])
+            _, rows = trace.snapshot()
+            self.assertEqual(rows[-1]["state"], "running")
+            stdout.write(json.dumps({"type": "turn.completed", "usage": {
+                "input_tokens": 120, "cached_input_tokens": 80, "output_tokens": 20,
+            }}) + "\n")
+            if len(started) == 1:
+                return Mock(returncode=1, stderr="Simulated failure")
+            output.write_text("read A", encoding="utf-8")
+            return Mock(returncode=0, stderr="")
+
+        with patch("grade_worksheet.resolve_local_tool", return_value="codex"), \
+                patch("grade_worksheet.subprocess.run", side_effect=fake_codex):
+            with self.assertRaisesRegex(RuntimeError, "Simulated failure"):
+                with track(trace, "transcript", submission_id="student-1", detail="Attempt 1") as step:
+                    run_codex("read", [], self.root, output, 5, model="test-model", step=step)
+            model = trace.prepare(None)
+            with track(trace, "transcript", submission_id="student-1", detail="Attempt 2") as step:
+                run_codex("read", [], self.root, output, 5, model=model, step=step)
+        self.assertEqual(started, ["test-model", "test-model"])
+        _, rows = trace.snapshot()
+        self.assertEqual([row["state"] for row in rows], ["failed", "done"])
+        self.assertEqual(sum(row["input_tokens"] + row["output_tokens"] for row in rows), 280)
+        self.assertEqual(sum(row["cached_input_tokens"] for row in rows), 160)
+        self.assertTrue(all(row["elapsed"] >= 0 for row in rows))
 
 
 if __name__ == "__main__":

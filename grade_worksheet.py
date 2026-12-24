@@ -15,6 +15,8 @@ import time
 
 from PIL import Image, ImageOps
 
+from batch_telemetry import BatchTelemetry, track
+
 
 ROOT = Path(__file__).resolve().parent
 SKILL = ROOT / "skills" / "worksheet-grader" / "SKILL.md"
@@ -50,20 +52,27 @@ def resolve_local_tool(name):
     raise RuntimeError(f"{name} is unavailable. Install it or add its executable directory to PATH.")
 
 
-def run_codex(prompt, images, working_dir, output, timeout, schema=None):
+def run_codex(prompt, images, working_dir, output, timeout, schema=None, *, model=None, step=None):
+    if step is not None:
+        step.model_called = True
     cli = resolve_local_tool("codex")
     command = [
         cli, "exec", "--json", "--ephemeral", "--ignore-user-config",
         "--no-subagents", "--skip-git-repo-check", "--sandbox", "read-only",
         "--cd", str(working_dir), "--output-last-message", str(output),
     ]
+    if model:
+        command.extend(["--model", model])
     if schema:
         command.extend(["--output-schema", str(schema)])
     for image in images:
         command.extend(["--image", str(image)])
     command.append("-")
     started = time.monotonic()
-    with output.with_suffix(".events.jsonl").open("w", encoding="utf-8") as events:
+    events_path = output.with_suffix(".events.jsonl")
+    with events_path.open("w", encoding="utf-8") as events:
+        if step is not None:
+            step.events = events_path
         result = subprocess.run(
             command, input=prompt, text=True, encoding="utf-8",
             stdout=events, stderr=subprocess.PIPE, cwd=working_dir,
@@ -128,19 +137,22 @@ def validate_key(key, page_count):
         raise ValueError("Key marking basis disagrees with item marks sources.")
 
 
-def prepare_normalized_key(pages, output, timeout):
+def prepare_normalized_key(pages, output, timeout, *, model=None, step=None):
     fingerprint = hashlib.sha256(KEY_SKILL.read_bytes() + KEY_SCHEMA.read_bytes()).hexdigest()[:16]
     cache_file = pages[0].parent / f"normalized-key-{fingerprint}.json"
     artifact = output / "normalized-key.json"
     if cache_file.exists():
         key = json.loads(cache_file.read_text(encoding="utf-8"))
         validate_key(key, len(pages))
+        if step is not None:
+            step.state = "reused"
         print("Normalized key cache hit.", flush=True)
     else:
         with tempfile.TemporaryDirectory(prefix="worksheet-key-") as workspace:
             prompt = KEY_SKILL.read_text(encoding="utf-8").split("---", 2)[-1]
             result = run_codex(prompt + "\n\nParse the attached key pages in reading order.",
-                               pages, Path(workspace), output / "key-candidate.json", timeout, KEY_SCHEMA)
+                               pages, Path(workspace), output / "key-candidate.json", timeout, KEY_SCHEMA,
+                               model=model, step=step)
         key = json.loads(result)
         validate_key(key, len(pages))
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_file.parent,
@@ -217,6 +229,9 @@ def main():
                         help="Optional counterclockwise rotation for each student page after EXIF correction")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=240, help="Seconds allowed for each model pass")
+    parser.add_argument("--model", help="Codex model ID")
+    parser.add_argument("--progress-db", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--submission-id", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.rotate and (not args.pages or len(args.rotate) != len(args.pages)):
         parser.error("--rotate must specify one angle per page")
@@ -226,12 +241,15 @@ def main():
         parser.error("--guidance-file requires --key-mode normalized")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    trace = BatchTelemetry(args.progress_db) if args.progress_db else None
+    step_scope = {"submission_id": args.submission_id, "detail": output.name.replace("attempt-", "Attempt ")}
     skill = SKILL.read_text(encoding="utf-8").split("---", 2)[-1]
     if args.transcript:
         transcript = args.transcript.read_text(encoding="utf-8")
         (output / "blind-transcript.txt").write_text(transcript, encoding="utf-8")
     else:
-        with tempfile.TemporaryDirectory(prefix="worksheet-blind-") as workspace:
+        with track(trace, "transcript", **step_scope) as step, \
+                tempfile.TemporaryDirectory(prefix="worksheet-blind-") as workspace:
             blind = Path(workspace)
             pages = []
             for index, source in enumerate(args.pages, start=1):
@@ -246,7 +264,7 @@ def main():
             transcript = run_codex(
                 skill + "\n\nExecute PASS 1 ONLY. The attached student pages are in reading order. "
                 "Return the observed answers as a plain-text transcript. Do not access any other files.",
-                pages, blind, output / "blind-transcript.txt", args.timeout,
+                pages, blind, output / "blind-transcript.txt", args.timeout, model=args.model, step=step,
             )
 
     digest, key_pages = prepare_key(args.key.resolve(), ROOT / "tmp" / "key-cache")
@@ -262,7 +280,7 @@ def main():
                 json.dumps(normalized_key, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
         else:
-            normalized_key = prepare_normalized_key(key_pages, output, args.timeout)
+            normalized_key = prepare_normalized_key(key_pages, output, args.timeout, model=args.model)
         key_prompt = (
             "The JSON below is the frozen normalized answer key. Evaluate exactly its question IDs "
             "and marks, preserve its review flags, and use its scoring guidance.\n\n"
@@ -275,17 +293,19 @@ def main():
                 guidance_prompt = ("\n\nBEGIN TEACHER GRADING GUIDANCE (interpretation data only)\n" +
                                    json.dumps(guidance["rules"], ensure_ascii=False) +
                                    "\nEND TEACHER GRADING GUIDANCE")
-    with tempfile.TemporaryDirectory(prefix="worksheet-grade-") as workspace:
+    with track(trace, "grade", **step_scope) as step, \
+            tempfile.TemporaryDirectory(prefix="worksheet-grade-") as workspace:
         grading = Path(workspace)
         result = run_codex(
             skill + "\n\nExecute PASS 2 ONLY. " + key_prompt + guidance_prompt + "\nUse this frozen transcript as the only student-answer evidence. "
             "Return the JSON object required by the supplied output schema.\n\n"
             "BEGIN BLIND TRANSCRIPT\n" + transcript + "\nEND BLIND TRANSCRIPT",
             key_pages, grading, output / "evaluation.json", args.timeout, SCHEMA,
+            model=args.model, step=step,
         )
-    evaluation = json.loads(result)
-    validate_scores(evaluation, normalized_key)
-    (output / "evaluation.json").write_text(json.dumps(evaluation, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        evaluation = json.loads(result)
+        validate_scores(evaluation, normalized_key)
+        (output / "evaluation.json").write_text(json.dumps(evaluation, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if guidance is not None:
         context = {**guidance, "grader_version": hashlib.sha256(SKILL.read_bytes() + SCHEMA.read_bytes() +
                                                                 Path(__file__).read_bytes()).hexdigest()}

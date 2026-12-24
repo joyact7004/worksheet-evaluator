@@ -15,6 +15,7 @@ import tempfile
 import httpx
 
 import batch_runner as runner
+from batch_telemetry import BatchTelemetry, TRACE_FILE, track
 from grade_worksheet import KEY_SCHEMA, KEY_SKILL, ROOT, prepare_key, prepare_normalized_key, resolve_local_tool
 from read_worksheet_heading import read_heading
 from evaluation_log import record_evaluation_event
@@ -128,15 +129,16 @@ def download_page(url, destination):
         staging.unlink(missing_ok=True)
 
 
-def identify_pending(client, batch, registry, job_dir, timeout):
+def identify_pending(client, batch, registry, job_dir, timeout, *, model=None, trace=None):
     candidates = {}
     for wid, pdf in registry["worksheets"].items():
         if not Path(pdf).is_file():
             continue
         try:
-            _, pages = prepare_key(Path(pdf), ROOT / "tmp" / "key-cache")
-            with tempfile.TemporaryDirectory(prefix="key-identify-") as tmp:
-                key = prepare_normalized_key(pages, Path(tmp), timeout)
+            with tempfile.TemporaryDirectory(prefix="key-identify-") as tmp, \
+                    track(trace, "key", worksheet_id=wid, detail=f"Candidate · {Path(pdf).name}") as step:
+                _, pages = prepare_key(Path(pdf), ROOT / "tmp" / "key-cache")
+                key = prepare_normalized_key(pages, Path(tmp), timeout, model=model, step=step)
             candidates[wid] = key["worksheet_title"]
         except (OSError, RuntimeError, ValueError) as exc:
             record_evaluation_event("answer_key_preparation_failed", batch_id=batch["batch"]["id"],
@@ -150,47 +152,50 @@ def identify_pending(client, batch, registry, job_dir, timeout):
         lease = client.request("POST", endpoint + "/claim", transient_retries=2,
                                json={"worker_id": f"local-{batch['batch']['id']}-{sid}"})
         try:
-            pages = []
-            for page in lease["pages"]:
-                path = job_dir / "downloads" / sid / f"page-{page['page_number']}.img"
-                download_page(page["url"], path)
-                pages.append(path)
-            heading_dir = job_dir / "headings" / sid
-            heading_file = heading_dir / "heading-v2.json"
-            if heading_file.exists():
-                heading = json.loads(heading_file.read_text(encoding="utf-8"))
-            else:
-                heading = read_heading(pages, heading_dir, timeout)
-            if item.get("guest"):
-                identity = client.request("PUT", endpoint + "/identification", json={
-                    "lease_token": lease["lease_token"], "student_name": heading["student_name"][:150],
-                    "class_label": heading["class_label"][:150], "section": heading["section"][:80],
+            with track(trace, "download", submission_id=sid, detail="Heading pages"):
+                pages = []
+                for page in lease["pages"]:
+                    path = job_dir / "downloads" / sid / f"page-{page['page_number']}.img"
+                    download_page(page["url"], path)
+                    pages.append(path)
+            with track(trace, "heading", submission_id=sid) as step:
+                heading_dir = job_dir / "headings" / sid
+                heading_file = heading_dir / "heading-v2.json"
+                if heading_file.exists():
+                    heading = json.loads(heading_file.read_text(encoding="utf-8"))
+                    step.state = "reused"
+                else:
+                    heading = read_heading(pages, heading_dir, timeout, model=model, step=step)
+                if item.get("guest"):
+                    identity = client.request("PUT", endpoint + "/identification", json={
+                        "lease_token": lease["lease_token"], "student_name": heading["student_name"][:150],
+                        "class_label": heading["class_label"][:150], "section": heading["section"][:80],
+                    })
+                    item = {**item, **identity}
+                normalize = lambda value: re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+                title = normalize(heading["worksheet_title"])
+                subject = normalize(heading["subject"])
+                number = normalize(heading["worksheet_number"])
+                selected_class = re.search(r"\b(?:class|grade)\s*(\d+)\b", item["class_name"], re.IGNORECASE)
+                heading_class = re.search(r"\b(?:class|grade)\s*(\d+)\b", heading["class_label"], re.IGNORECASE)
+                chapter = re.search(r"\bchapter\s*(\d+)\b", heading["chapter"], re.IGNORECASE)
+                if not item.get("guest") and selected_class and heading_class and selected_class.group(1) != heading_class.group(1):
+                    raise ValueError("Selected class does not match worksheet heading")
+                matches = [wid for wid, key_title in candidates.items()
+                           if title and subject and number and title in normalize(key_title)
+                           and subject in normalize(key_title)
+                           and re.search(r"\bworksheet\s+" + re.escape(number) + r"\b", normalize(key_title))
+                           and (not heading_class or not re.search(r"\bclass\s*(\d+)\b", key_title, re.IGNORECASE)
+                                or heading_class.group(1) == re.search(r"\bclass\s*(\d+)\b", key_title, re.IGNORECASE).group(1))
+                           and (not chapter or not re.search(r"\bchapter\s*(\d+)\b", key_title, re.IGNORECASE)
+                                or chapter.group(1) == re.search(r"\bchapter\s*(\d+)\b", key_title, re.IGNORECASE).group(1))]
+                if len(matches) != 1:
+                    raise ValueError("Worksheet heading did not match exactly one configured answer key")
+                client.request("PUT", endpoint + "/identification", json={
+                    "lease_token": lease["lease_token"], "worksheet_id": matches[0],
+                    "subject": heading["subject"], "worksheet_title": heading["worksheet_title"],
                 })
-                item = {**item, **identity}
-            normalize = lambda value: re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
-            title = normalize(heading["worksheet_title"])
-            subject = normalize(heading["subject"])
-            number = normalize(heading["worksheet_number"])
-            selected_class = re.search(r"\b(?:class|grade)\s*(\d+)\b", item["class_name"], re.IGNORECASE)
-            heading_class = re.search(r"\b(?:class|grade)\s*(\d+)\b", heading["class_label"], re.IGNORECASE)
-            chapter = re.search(r"\bchapter\s*(\d+)\b", heading["chapter"], re.IGNORECASE)
-            if not item.get("guest") and selected_class and heading_class and selected_class.group(1) != heading_class.group(1):
-                raise ValueError("Selected class does not match worksheet heading")
-            matches = [wid for wid, key_title in candidates.items()
-                       if title and subject and number and title in normalize(key_title)
-                       and subject in normalize(key_title)
-                       and re.search(r"\bworksheet\s+" + re.escape(number) + r"\b", normalize(key_title))
-                       and (not heading_class or not re.search(r"\bclass\s*(\d+)\b", key_title, re.IGNORECASE)
-                            or heading_class.group(1) == re.search(r"\bclass\s*(\d+)\b", key_title, re.IGNORECASE).group(1))
-                       and (not chapter or not re.search(r"\bchapter\s*(\d+)\b", key_title, re.IGNORECASE)
-                            or chapter.group(1) == re.search(r"\bchapter\s*(\d+)\b", key_title, re.IGNORECASE).group(1))]
-            if len(matches) != 1:
-                raise ValueError("Worksheet heading did not match exactly one configured answer key")
-            client.request("PUT", endpoint + "/identification", json={
-                "lease_token": lease["lease_token"], "worksheet_id": matches[0],
-                "subject": heading["subject"], "worksheet_title": heading["worksheet_title"],
-            })
-            print(f"{sid}: identified as {matches[0]}", flush=True)
+                print(f"{sid}: identified as {matches[0]}", flush=True)
         except (ValueError, OSError, RuntimeError, ApiError) as exc:
             record_evaluation_event("identification_failed", batch_id=batch["batch"]["id"], submission_id=sid,
                                     detail=exc, error_type=type(exc).__name__)
@@ -205,7 +210,7 @@ def needs_heading(item):
     return item["state"] == "QUEUED" and item["worksheet_id"] == "UNIDENTIFIED"
 
 
-def make_manifest(batch, registry, job_dir):
+def make_manifest(batch, registry, job_dir, *, trace=None):
     path = job_dir / "api-manifest.json"
     bid = batch["batch"]["id"]
     if path.exists():
@@ -241,15 +246,18 @@ def make_manifest(batch, registry, job_dir):
         item = by_id[sid]
         if not Path(item["key_pdf"]).is_file():
             continue
-        for page, destination in zip(remote["pages"], item["pages"], strict=True):
-            download_page(page["url"], Path(destination))
+        with track(trace, "download", submission_id=sid, detail="Grading pages"):
+            for page, destination in zip(remote["pages"], item["pages"], strict=True):
+                download_page(page["url"], Path(destination))
     return manifest
 
 
 class RemoteBatch:
-    def __init__(self, client, batch_id):
+    def __init__(self, client, batch_id, model, trace):
         self.client = client
         self.batch_id = batch_id
+        self.model = model
+        self.trace = trace
         self.key_ids = {}
         self.guidance_files = {}
 
@@ -326,14 +334,17 @@ class RemoteBatch:
             context = json.loads(context_path.read_text(encoding="utf-8"))
             payload.update(guidance_snapshot_id=context["snapshot_id"], guidance_rules_hash=context["rules_hash"],
                            grader_version=context["grader_version"])
-        self.client.request("PUT", self.endpoint(sid)+"/evaluation", json=payload)
+        with track(self.trace, "sync", submission_id=sid, detail=result_path.parent.name.replace("attempt-", "Attempt ")):
+            self.client.request("PUT", self.endpoint(sid)+"/evaluation", json=payload)
 
     def worker(self, item, row, attempt_dir, timeout):
         sid = item["submission_id"]
         try:
             lease = self.claim(sid)
             with self.heartbeat(sid, lease):
-                path, result = runner.run_attempt(item, row, attempt_dir, timeout, guidance_file=self.guidance_files[sid])
+                path, result = runner.run_attempt(item, row, attempt_dir, timeout,
+                                                  guidance_file=self.guidance_files[sid],
+                                                  model=self.model, trace=self.trace)
             try:
                 self.commit(sid, row, lease, result, path)
                 print(f"{sid}: backend evaluation committed", flush=True)
@@ -371,10 +382,16 @@ class RemoteBatch:
         return self.client.request("GET", f"/admin/batches/{self.batch_id}")
 
 
-def run_api_batch(client, batch_id, registry, job_dir, workers=2, timeout=240):
+def run_api_batch(client, batch_id, registry, job_dir, workers=2, timeout=240, *, model=None):
     record_evaluation_event("batch_started", batch_id=batch_id)
     try:
-        result = _run_api_batch(client, batch_id, registry, job_dir, workers, timeout)
+        job_dir = job_dir.resolve()
+        job_dir.mkdir(parents=True, exist_ok=True)
+        with runner.batch_lock(job_dir / "batch.lock"):
+            trace = BatchTelemetry(job_dir / TRACE_FILE)
+            model = trace.prepare(model)
+            with track(trace, "run"):
+                result = _run_api_batch(client, batch_id, registry, job_dir, workers, timeout, model, trace)
     except Exception as exc:
         record_evaluation_event("batch_failed", batch_id=batch_id, detail=exc, error_type=type(exc).__name__)
         raise
@@ -388,45 +405,42 @@ def run_api_batch(client, batch_id, registry, job_dir, workers=2, timeout=240):
     return result
 
 
-def _run_api_batch(client, batch_id, registry, job_dir, workers, timeout):
-    job_dir = job_dir.resolve()
-    job_dir.mkdir(parents=True, exist_ok=True)
+def _run_api_batch(client, batch_id, registry, job_dir, workers, timeout, model, trace):
     started = time.monotonic()
-    remote = RemoteBatch(client, batch_id)
-    with runner.batch_lock(job_dir / "batch.lock"):
-        registry = discover_keys(registry)
-        batch = client.request("GET", f"/admin/batches/{batch_id}")
-        if any(needs_heading(item) for item in batch["items"]):
+    remote = RemoteBatch(client, batch_id, model, trace)
+    registry = discover_keys(registry)
+    batch = client.request("GET", f"/admin/batches/{batch_id}")
+    if any(needs_heading(item) for item in batch["items"]):
+        resolve_local_tool("codex")
+        batch = identify_pending(client, batch, registry, job_dir, timeout, model=model, trace=trace)
+    manifest = make_manifest(batch, registry, job_dir, trace=trace)
+    if not manifest["submissions"]:
+        return batch
+    db = runner.open_checkpoint(job_dir, manifest)
+    try:
+        # If the backend committed before the local checkpoint, never regrade that item.
+        with db:
+            for item in batch["items"]:
+                if item["state"] == "EVALUATED":
+                    db.execute("""UPDATE submissions SET state='EVALUATED',score=?,max_score=?,updated_at=?
+                                  WHERE submission_id=? AND state NOT IN ('EVALUATED','FAILED')""",
+                               (item["ai_score"], item["max_score"], runner.stamp(), item["submission_id"]))
+                elif item["state"] == "FAILED":
+                    db.execute("""UPDATE submissions SET state='FAILED',failure_code=?,updated_at=?
+                                  WHERE submission_id=? AND state NOT IN ('EVALUATED','FAILED')""",
+                               (item["failure_code"], runner.stamp(), item["submission_id"]))
+        runner.preflight(db, manifest["submissions"], job_dir, timeout, model=model, trace=trace)
+        remote.register_keys(db)
+        remote.prepare_guidance(db, batch, job_dir)
+        if db.execute("SELECT 1 FROM submissions WHERE state='QUEUED' LIMIT 1").fetchone():
             resolve_local_tool("codex")
-            batch = identify_pending(client, batch, registry, job_dir, timeout)
-        manifest = make_manifest(batch, registry, job_dir)
-        if not manifest["submissions"]:
-            return batch
-        db = runner.open_checkpoint(job_dir, manifest)
-        try:
-            # If the backend committed before the local checkpoint, never regrade that item.
-            with db:
-                for item in batch["items"]:
-                    if item["state"] == "EVALUATED":
-                        db.execute("""UPDATE submissions SET state='EVALUATED',score=?,max_score=?,updated_at=?
-                                      WHERE submission_id=? AND state NOT IN ('EVALUATED','FAILED')""",
-                                   (item["ai_score"], item["max_score"], runner.stamp(), item["submission_id"]))
-                    elif item["state"] == "FAILED":
-                        db.execute("""UPDATE submissions SET state='FAILED',failure_code=?,updated_at=?
-                                      WHERE submission_id=? AND state NOT IN ('EVALUATED','FAILED')""",
-                                   (item["failure_code"], runner.stamp(), item["submission_id"]))
-            runner.preflight(db, manifest["submissions"], job_dir, timeout)
-            remote.register_keys(db)
-            remote.prepare_guidance(db, batch, job_dir)
-            if db.execute("SELECT 1 FROM submissions WHERE state='QUEUED' LIMIT 1").fetchone():
-                resolve_local_tool("codex")
-            runner.execute(db, manifest["submissions"], job_dir, workers, timeout, run_worker=remote.worker)
-            final = remote.reconcile(db)
-            write_json(job_dir / "backend-summary.json", final)
-            return final
-        finally:
-            runner.write_summary(db, job_dir, time.monotonic() - started)
-            db.close()
+        runner.execute(db, manifest["submissions"], job_dir, workers, timeout, run_worker=remote.worker)
+        final = remote.reconcile(db)
+        write_json(job_dir / "backend-summary.json", final)
+        return final
+    finally:
+        runner.write_summary(db, job_dir, time.monotonic() - started)
+        db.close()
 
 
 def main():
@@ -438,13 +452,14 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=240)
+    parser.add_argument("--model", help="Codex model ID for a new batch")
     args = parser.parse_args()
     if args.workers < 1 or args.timeout < 1:
         parser.error("Workers and timeout must be positive")
     client = BackendClient(args.api, args.email, getpass("Admin password: "))
     try:
         result = run_api_batch(client, args.batch_id, load_registry(args.registry.resolve()),
-                               args.output, args.workers, args.timeout)
+                               args.output, args.workers, args.timeout, model=args.model)
         print(f"Backend batch: {result['batch']['status']}")
     finally:
         client.close()

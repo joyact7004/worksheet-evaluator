@@ -13,16 +13,18 @@ from PyQt6.QtWidgets import (
     QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QScrollArea, QSplitter,
     QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget, QDialog, QProgressBar,
 )
-from PyQt6.QtGui import QPixmap, QDesktopServices
+from PyQt6.QtGui import QColor, QPixmap, QDesktopServices
 from io import BytesIO
 import socket
 
 from api_batch_runner import BackendClient, run_api_batch, write_json, discover_keys, KEY_FOLDER
+from batch_telemetry import BatchTelemetry, STEP_LABELS, TRACE_FILE
 from .widgets import (
     ImageViewer, button, card, configure_style, highlight_submission_dates, icon, label, metric, rows,
     selected, submission_date_picker, table, worksheet_art,
 )
 from .management import ManagementPage
+from .batch_steps import BatchModelDialog, BatchStepsDialog, duration, tokens, tracked_time
 from .identity import SubmissionIdentityDialog
 from .report import render_report
 from evaluation_log import LOG_PATH as EVALUATION_LOG_PATH, record_evaluation_event
@@ -31,6 +33,7 @@ from evaluation_log import LOG_PATH as EVALUATION_LOG_PATH, record_evaluation_ev
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY_FILE = ROOT / "backend-data" / "desktop-key-registry.json"
 DEMO_ACCOUNTS = ROOT / "backend-data" / "test-accounts.json"
+BATCH_OUTPUT = ROOT / "output" / "desktop-batches"
 
 
 def read_registry():
@@ -253,10 +256,15 @@ class AdminPage(QWidget):
         self.running = False
         self.polling = False
         self.retrying = False
+        self.creating = False
         self.start_request = None
+        self.worksheet_steps = {}
         self.timer = QTimer(self)
         self.timer.setInterval(5000)
         self.timer.timeout.connect(self.poll)
+        self.steps_timer = QTimer(self)
+        self.steps_timer.setInterval(1000)
+        self.steps_timer.timeout.connect(self.update_run_steps)
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         header = QHBoxLayout()
@@ -356,7 +364,7 @@ class AdminPage(QWidget):
         self.pause.clicked.connect(self.pause_batch)
         self.pause.setEnabled(False)
         self.resume = button("Resume", True)
-        self.resume.clicked.connect(self.run_selected)
+        self.resume.clicked.connect(lambda: self.run_selected())
         self.resume.setEnabled(False)
         batch_controls.addWidget(self.pause)
         batch_controls.addWidget(self.resume)
@@ -367,8 +375,17 @@ class AdminPage(QWidget):
         self.batch_progress.setTextVisible(False)
         self.batch_progress.setFixedHeight(10)
         bx.addWidget(self.batch_progress)
-        self.items = table(["Student / Class", "Worksheet", "Progress", "Score"])
+        telemetry_bar = QHBoxLayout()
+        self.batch_usage = label("", "muted", True)
+        telemetry_bar.addWidget(self.batch_usage, 1)
+        self.run_details = button("Run details", glyph="document", tone="info")
+        self.run_details.setEnabled(False)
+        self.run_details.clicked.connect(self.show_run_details)
+        telemetry_bar.addWidget(self.run_details)
+        bx.addLayout(telemetry_bar)
+        self.items = table(["Student / Class", "Worksheet", "Progress", "Score", "Tokens"])
         self.items.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.items.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.items.doubleClicked.connect(self.open_evaluation)
         bx.addWidget(self.items)
         self.failure_detail = label("", "warning", True)
@@ -513,7 +530,8 @@ class AdminPage(QWidget):
             date_text = QDate.fromString(self.next_pending_date, "yyyy-MM-dd").toString("dd MMM")
             self.pending_date_button.setText(f"View pending for {date_text}")
         self.preview_note.setText("\n".join(notes))
-        self.start.setEnabled(not self.running and not self.retrying and data.get("pending_count", 0) > 0)
+        self.start.setEnabled(not self.running and not self.retrying and not self.creating
+                              and data.get("pending_count", 0) > 0)
 
     def go_to_pending_date(self):
         if not self.running and getattr(self, "next_pending_date", None):
@@ -562,12 +580,63 @@ class AdminPage(QWidget):
         self.batch_status.setText(f"{evaluated}/{len(items)} evaluated · {failed} failed · {batch['status'].title()}")
         self.batch_progress.setRange(0, max(1, len(items)))
         self.batch_progress.setValue(evaluated + failed)
+        self.worksheet_steps = {}
         rows(self.items, [(i["submission_id"], [self.student_class_label(i), i["worksheet_title"],
                                                self.batch_item_progress(i),
-                                               f"{i['ai_score']:g}/{i['max_score']:g}" if i.get("ai_score") is not None else "—"])
+                                               f"{i['ai_score']:g}/{i['max_score']:g}" if i.get("ai_score") is not None else "—",
+                                               "—"])
                           for i in items])
         self.resume.setEnabled(not self.running and batch["status"] == "RUNNING")
+        self.run_details.setEnabled(True)
+        self.update_run_steps()
         self.update_batch_selection()
+
+    def update_run_steps(self):
+        if not self.current_batch_id:
+            return
+        job_dir = BATCH_OUTPUT / self.current_batch_id
+        model, trace_rows = BatchTelemetry(job_dir / TRACE_FILE).snapshot()
+        self.worksheet_steps = {}
+        for step in trace_rows:
+            if step["submission_id"]:
+                self.worksheet_steps.setdefault(step["submission_id"], []).append(step)
+        if trace_rows:
+            runs = [row for row in trace_rows if row["stage"] == "run"
+                    and (self.running or row["state"] != "running")]
+            shared = [row for row in trace_rows if row["stage"] == "key"]
+            self.batch_usage.setText(f"{model or 'Codex default'} · {tokens(trace_rows, '0 recorded')} tokens · "
+                                     f"{duration(tracked_time(runs))} elapsed")
+            active_keys = any(row["state"] == "running" for row in shared) and self.running
+            if active_keys:
+                self.batch_usage.setText(self.batch_usage.text() + " · Preparing answer keys")
+        else:
+            self.batch_usage.setText("Preparing local runner…" if self.running else "Run details are stored on the manager PC.")
+        for row in range(self.items.rowCount()):
+            sid = self.items.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            item = self.batch_items[sid]
+            progress = self.batch_item_progress(item)
+            progress_cell, token_cell = self.items.item(row, 2), self.items.item(row, 4)
+            if progress_cell.text() != progress:
+                progress_cell.setText(progress)
+                progress_cell.setToolTip(progress)
+            steps = self.worksheet_steps.get(sid, [])
+            if item["state"] == "QUEUED" and self.running and steps and steps[-1]["state"] == "running":
+                progress_cell.setForeground(QColor("#24467C"))
+            elif item["state"] == "QUEUED":
+                progress_cell.setForeground(QColor("#955012"))
+            token_count = tokens(steps)
+            if token_cell.text() != token_count:
+                token_cell.setText(token_count)
+                token_cell.setToolTip(f"{token_count} recorded worksheet tokens. Open Run details for each call.")
+
+    def show_run_details(self):
+        bid, sid = self.current_batch_id, selected(self.items)
+        if bid:
+            dialog = BatchStepsDialog(self, BATCH_OUTPUT / bid,
+                                      lambda: self.batch_items.get(sid),
+                                      lambda: self.running and self.current_batch_id == bid)
+            dialog.exec()
+            dialog.deleteLater()
 
     def batch_item_progress(self, item):
         if item["state"] == "FAILED":
@@ -579,8 +648,18 @@ class AdminPage(QWidget):
                 return "Retry queued"
             if current == "EVALUATED":
                 return "Evaluated on retry"
-        if item["state"] == "QUEUED" and item["attempts"]:
-            return "Claimed / grading"
+        if item["state"] == "QUEUED":
+            steps = self.worksheet_steps.get(item["submission_id"], [])
+            if self.running and steps:
+                last = steps[-1]
+                if last["state"] == "running":
+                    return STEP_LABELS[last["stage"]]
+                if last["stage"] == "sync" and last["state"] == "done":
+                    return "Saved"
+                if last["state"] == "failed":
+                    return "Step failed · waiting"
+            if item["attempts"]:
+                return "Claimed / grading"
         return item["state"].title()
 
     def update_batch_selection(self):
@@ -658,27 +737,36 @@ class AdminPage(QWidget):
                         done, lambda message: self.show_run_error("retry_failed", message), finished)
 
     def start_batch(self):
-        if self.running or self.retrying:
+        if self.running or self.retrying or self.creating:
             return
         date_value = self.selected_date()
+        dialog = BatchModelDialog(self, date_value)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        model = dialog.model
+        dialog.deleteLater()
+        if not accepted:
+            return
         if self.start_request is None or self.start_request[0] != date_value:
             self.start_request = (date_value, uuid4().hex)
         key = self.start_request[1]
         self.run_error.hide()
+        self.creating = True
         self.start.setEnabled(False)
         self.batch_status.setText("Creating batch…")
 
         def created(result):
+            self.creating = False
             self.start_request = None
             self.set_batch(result)
             self.batch_tabs.setCurrentIndex(1)
             if result["batch"]["status"] == "RUNNING":
-                self.run_selected()
+                self.run_selected(model=model)
                 self.refresh()
             else:
                 self.refresh()
 
         def failed(message):
+            self.creating = False
             self.show_run_error("batch_creation_failed", message)
             self.update_preview()
 
@@ -686,14 +774,14 @@ class AdminPage(QWidget):
                                                         json={"date": date_value, "idempotency_key": key}),
                         created, failed)
 
-    def run_selected(self):
+    def run_selected(self, *, model=None):
         bid = self.current_batch_id
         if self.running or self.retrying or not bid:
             return
         self.running = True
         self.run_error.hide()
         self.update_batch_selection()
-        self.job_dir = ROOT / "output" / "desktop-batches" / bid
+        self.job_dir = BATCH_OUTPUT / bid
         self.job_dir.mkdir(parents=True, exist_ok=True)
         self.resume.setEnabled(False)
         self.pause.setEnabled(True)
@@ -703,6 +791,8 @@ class AdminPage(QWidget):
         self.history.setEnabled(False)
         self.batch_status.setText("Preparing local worker pool…")
         self.timer.start()
+        self.steps_timer.start()
+        self.update_run_steps()
         client, registry = self.app.client, json.loads(json.dumps(self.app.registry))
 
         def done(result):
@@ -712,14 +802,16 @@ class AdminPage(QWidget):
         def finished():
             self.running = False
             self.timer.stop()
+            self.steps_timer.stop()
             self.pause.setEnabled(False)
             self.date.setEnabled(True)
             self.today_date.setEnabled(True)
             self.history.setEnabled(True)
+            self.update_run_steps()
             self.update_preview()
             self.refresh()
 
-        self.app.submit(lambda: run_api_batch(client, bid, registry, self.job_dir, workers=2),
+        self.app.submit(lambda: run_api_batch(client, bid, registry, self.job_dir, workers=2, model=model),
                         done, lambda message: self.show_run_error("desktop_batch_failed", message), finished)
 
     def pause_batch(self):

@@ -14,6 +14,7 @@ import sys
 import time
 
 from grade_worksheet import ROOT, prepare_key, prepare_normalized_key, validate_key, validate_scores
+from batch_telemetry import track
 
 
 MAX_ATTEMPTS = 3
@@ -163,7 +164,7 @@ def read_completed(attempt_dir, key_hash, pinned_key):
     return result_path, evaluation
 
 
-def preflight(db, items, job_dir, timeout):
+def preflight(db, items, job_dir, timeout, *, model=None, trace=None):
     prepared = {}
     for item in items:
         sid = item["submission_id"]
@@ -192,16 +193,21 @@ def preflight(db, items, job_dir, timeout):
             group_dir.mkdir(parents=True, exist_ok=True)
             pinned_key = group_dir / "normalized-key.json"
             try:
-                digest, key_pages = prepare_key(key_pdf, ROOT / "tmp" / "key-cache")
-                if digest != key_hash:
-                    raise ValueError("PDF changed during preflight.")
+                with track(trace, "key", worksheet_id=group[0], detail=f"Check PDF · {key_pdf.name}"):
+                    digest, key_pages = prepare_key(key_pdf, ROOT / "tmp" / "key-cache")
+                    if digest != key_hash:
+                        raise ValueError("PDF changed during preflight.")
                 if pinned_key.exists():
-                    validate_key(json.loads(pinned_key.read_text(encoding="utf-8")), len(key_pages))
+                    with track(trace, "key", worksheet_id=group[0], detail=f"Pinned rubric · {key_pdf.name}") as step:
+                        validate_key(json.loads(pinned_key.read_text(encoding="utf-8")), len(key_pages))
+                        step.state = "reused"
                     print(f"Key {item['worksheet_id']}: pinned key reused", flush=True)
                 else:
                     for attempt in range(1, MAX_ATTEMPTS + 1):
                         try:
-                            prepare_normalized_key(key_pages, group_dir, timeout)
+                            with track(trace, "key", worksheet_id=group[0],
+                                       detail=f"Attempt {attempt} · {key_pdf.name}") as step:
+                                prepare_normalized_key(key_pages, group_dir, timeout, model=model, step=step)
                             break
                         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                             if attempt == MAX_ATTEMPTS:
@@ -235,7 +241,7 @@ def preflight(db, items, job_dir, timeout):
                 commit_result(db, sid, path, result)
 
 
-def run_attempt(item, row, attempt_dir, timeout, guidance_file=None):
+def run_attempt(item, row, attempt_dir, timeout, guidance_file=None, *, model=None, trace=None):
     attempt_dir.mkdir(parents=True, exist_ok=True)
     if file_hash(Path(item["key_pdf"])) != row["key_hash"]:
         raise ValueError("Answer-key PDF changed after preflight.")
@@ -256,6 +262,10 @@ def run_attempt(item, row, attempt_dir, timeout, guidance_file=None):
     ]
     if guidance_file is not None:
         command.extend(["--guidance-file", str(guidance_file)])
+    if model:
+        command.extend(["--model", model])
+    if trace is not None:
+        command.extend(["--progress-db", str(trace.path), "--submission-id", item["submission_id"]])
     with (attempt_dir / "runner.log").open("w", encoding="utf-8") as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
                                 timeout=2 * timeout + 60, check=False, cwd=ROOT,
