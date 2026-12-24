@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review queue · ALC Learn</title>
+<style>
+  :root{font:16px/1.5 "Segoe UI",system-ui,sans-serif;color:#211d35;background:#f5f5fa;--accent:#5d46c6;--muted:#666379;--border:#e4e1ee}
+  *{box-sizing:border-box}body{margin:0}.top{background:#29213f;color:white}.bar,main{max-width:1100px;margin:auto;padding:18px 24px}.bar{display:flex;justify-content:space-between;align-items:center;gap:16px}.brand{font-size:1.2rem;font-weight:750}.account{display:flex;align-items:center;gap:12px}.account span{overflow-wrap:anywhere}
+  main{padding-top:30px}h1{font-size:clamp(1.85rem,5vw,2.6rem);letter-spacing:-.045em;line-height:1.15;margin:0 0 7px}.hint{color:var(--muted);margin:0 0 20px}
+  button,select{font:inherit;border:1px solid var(--border);border-radius:9px;min-height:42px;padding:7px 12px;background:white;color:var(--accent)}button{font-weight:650;cursor:pointer}button:disabled{opacity:.65;cursor:wait}select{color:#211d35;max-width:100%}button:focus-visible,select:focus-visible{outline:3px solid #a99aec;outline-offset:2px}
+  .filters{display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin-bottom:14px}.filters label{display:grid;gap:4px;font-size:.86rem;font-weight:650}.filters button{margin-left:auto}.panel{background:white;border:1px solid var(--border);border-radius:16px;overflow:hidden}.notice{margin:0;padding:22px;color:var(--muted)}.notice.error{color:#922d3a}
+  ul{list-style:none;margin:0;padding:0}li{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1.1fr) auto;gap:14px;align-items:center;padding:16px 19px;border-top:1px solid var(--border)}li:first-child{border-top:0}.name{font-weight:700}.sub{color:var(--muted);font-size:.88rem}.name,.sub{overflow-wrap:anywhere}.result{text-align:right;white-space:nowrap}.status{display:inline-block;border-radius:999px;padding:3px 9px;background:#efeaff;color:#4b36a6;font-size:.78rem;font-weight:700;margin-bottom:4px}.flagged{background:#fff1d7;color:#875400}.approved{background:#e7f5ef;color:#23664e}.score{font-weight:650}
+  #worksheets li{display:block;padding:0}.worksheet-link{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1.1fr) auto;gap:14px;align-items:center;padding:16px 19px;text-decoration:none;color:inherit}.worksheet-link:hover{background:#faf8ff}.worksheet-link:focus-visible{outline:3px solid #a99aec;outline-offset:-3px}.open-review{color:var(--accent);font-weight:650;font-size:.82rem}
+  @media(max-width:600px){.bar,main{padding-left:15px;padding-right:15px}.account span{font-size:.85rem}.worksheet-link{grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;padding:13px}li .class-info{grid-row:2;grid-column:1}.result{grid-column:2;grid-row:1/3}.filters button{margin-left:0}}
+</style>
+</head>
+<body>
+<header class="top"><div class="bar"><span class="brand">ALC Learn</span><div class="account"><span id="teacher-name"></span><button id="signout" type="button">Sign out</button></div></div></header>
+<main>
+  <h1>Review queue</h1>
+  <p class="hint">Evaluated worksheets for your assigned classes and subjects.</p>
+  <div class="filters">
+    <label>Class and section<select id="class"><option value="">All classes</option></select></label>
+    <label>Status<select id="status"><option value="pending">Ready for review</option><option value="flagged">Needs attention</option><option value="published">Published</option><option value="">All statuses</option></select></label>
+    <button id="refresh" type="button">Refresh</button>
+  </div>
+  <section class="panel" aria-label="Evaluated worksheets">
+    <p id="notice" class="notice" role="status">Loading worksheets…</p>
+    <ul id="worksheets"></ul>
+  </section>
+</main>
+<template id="worksheet"><li><a class="worksheet-link"><div><div class="name student"></div><div class="sub title"></div></div><div class="class-info"><div class="name class-name"></div><div class="sub subject"></div></div><div class="result"><span class="status"></span><div class="score"></div><span class="open-review">Open review →</span></div></a></li></template>
+<script>
+  const $ = id => document.getElementById(id);
+  let evaluations = [];
+  const isPublished = row => row.approval_status === 'APPROVED';
+  const needsAttention = row => !isPublished(row) && Boolean(row.ai_needs_review);
+  const notice = (message, error = false) => {
+    $('notice').textContent = message;
+    $('notice').hidden = !message;
+    $('notice').classList.toggle('error', error);
+  };
+  function render() {
+    const classId = $('class').value;
+    const status = $('status').value;
+    const rows = evaluations.filter(row => (!classId || row.class_id === classId) && (
+      !status || (status === 'pending' && !isPublished(row)) ||
+      (status === 'flagged' && needsAttention(row)) || (status === 'published' && isPublished(row))
+    ));
+    rows.sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)));
+    const fragment = document.createDocumentFragment();
+    for (const row of rows) {
+      const item = $('worksheet').content.cloneNode(true);
+      item.querySelector('.worksheet-link').href = '/teacher/review/' + encodeURIComponent(row.id);
+      item.querySelector('.student').textContent = row.student_name;
+      item.querySelector('.title').textContent = row.worksheet_title;
+      item.querySelector('.class-name').textContent = row.class_name;
+      item.querySelector('.subject').textContent = [row.subject, row.submission_date].filter(Boolean).join(' · ');
+      const badge = item.querySelector('.status');
+      badge.textContent = isPublished(row) ? 'Published' : needsAttention(row) ? 'Needs attention' : 'Ready for review';
+      badge.classList.toggle('approved', isPublished(row));
+      badge.classList.toggle('flagged', needsAttention(row));
+      item.querySelector('.score').textContent = `${row.final_score} / ${row.max_score}`;
+      fragment.append(item);
+    }
+    $('worksheets').replaceChildren(fragment);
+    notice(rows.length ? '' : evaluations.length ? 'No worksheets match these filters.' : 'No evaluated worksheets in your assignments yet.');
+  }
+  async function load() {
+    $('refresh').disabled = true;
+    $('class').disabled = $('status').disabled = true;
+    $('worksheets').replaceChildren();
+    notice('Loading worksheets…');
+    try {
+      const response = await fetch('/teacher/web/queue');
+      if (response.status === 401) { location.replace('/'); return; }
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      $('teacher-name').textContent = data.teacher_name;
+      evaluations = data.evaluations;
+      const selected = $('class').value;
+      const classes = new Map(evaluations.map(row => [row.class_id, row.class_name]));
+      $('class').replaceChildren(new Option('All classes', ''), ...Array.from(classes, ([id, name]) => new Option(name, id)));
+      if (classes.has(selected)) $('class').value = selected;
+      render();
+      $('class').disabled = $('status').disabled = false;
+    } catch {
+      notice('Could not load the review queue. Select Refresh to try again.', true);
+    } finally {
+      $('refresh').disabled = false;
+    }
+  }
+  $('class').addEventListener('change', render);
+  $('status').addEventListener('change', render);
+  $('refresh').addEventListener('click', load);
+  $('signout').addEventListener('click', async () => {
+    $('signout').disabled = true;
+    try {
+      const response = await fetch('/teacher/web/logout', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+      if (!response.ok) throw new Error();
+      location.replace('/');
+    } catch {
+      notice('Could not sign out. Try again.', true);
+      $('signout').disabled = false;
+    }
+  });
+  load();
+</script>
+</body>
+</html>

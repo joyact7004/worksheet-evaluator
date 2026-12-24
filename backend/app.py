@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.responses import HTMLResponse
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg import OperationalError
 
@@ -24,15 +24,25 @@ from .db import Database
 from .models import (
     ApproveRequest, BatchRequest, ClaimRequest, EvaluationRequest, FailureRequest,
     KeyRequest, LeaseRequest, Login, OverrideRequest, ParsedKey, SubmissionRequest, GuestSubmission, IdentificationRequest,
-    ClassroomCreate, TeacherCreate, TeacherAssignments,
-    QuestionReviewRequest, ImprovementFeedbackRequest, GuidanceSnapshotRequest,
+    ClassroomCreate, TeacherCreate, TeacherAssignments, TeacherProfileUpdate, TeacherWebLogin,
+    QuestionReviewRequest, ImprovementFeedbackRequest, GuidanceSnapshotRequest, WebPublishRequest,
     SubmissionIdentityUpdate,
 )
 from .security import expiry, now, token_hash, verify_password, hash_password
 from .storage import LocalStorage, storage_for
 from .api_diagnostics import record_api_failure
 from .report_data import report_questions
+from .report_html import render_report
 from .submission_identity import UNKNOWN_NAME, UNKNOWN_CLASS, unassigned_class_id, match_class
+
+
+TEACHER_COOKIE = "alc_teacher_session"
+TEACHER_SUBJECT_SCOPE = """ AND (
+    NOT EXISTS (SELECT 1 FROM teacher_class_subjects t WHERE t.class_id=m.class_id AND t.user_id=m.user_id)
+    OR EXISTS (SELECT 1 FROM teacher_class_subjects t WHERE t.class_id=m.class_id AND t.user_id=m.user_id
+               AND t.subject_key=LOWER(TRIM(s.subject)))
+)"""
+NO_STORE = {"Cache-Control": "no-store"}
 
 
 def new_id():
@@ -86,19 +96,25 @@ def create_app(settings=None):
             "detail": f"Backend error. Reference {reference}", "error_reference": reference,
         })
 
-    def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
-        if credentials is None:
-            raise HTTPException(401, "Authentication required", headers={"WWW-Authenticate": "Bearer"})
+    def session_user(token):
+        if not token or len(token) > 128:
+            return None
         with database.connect() as conn:
             row = conn.execute(
                 """SELECT u.id,u.center_id,u.name,u.email,u.role,c.timezone
                    FROM sessions s JOIN users u ON u.id=s.user_id JOIN centers c ON c.id=u.center_id
                    WHERE s.token_hash=? AND s.expires_at>? AND u.active=1""",
-                (token_hash(credentials.credentials), now()),
+                (token_hash(token), now()),
             ).fetchone()
-        if row is None:
+        return dict(row) if row is not None else None
+
+    def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
+        if credentials is None:
+            raise HTTPException(401, "Authentication required", headers={"WWW-Authenticate": "Bearer"})
+        user = session_user(credentials.credentials)
+        if user is None:
             raise HTTPException(401, "Invalid or expired session", headers={"WWW-Authenticate": "Bearer"})
-        return dict(row)
+        return user
 
     def role(required):
         def check(user=Depends(current_user)):
@@ -176,13 +192,14 @@ def create_app(settings=None):
                          (now(), batch_id))
 
     def teacher_evaluation(conn, evaluation_id, user, lock=False):
-        sql = """SELECT e.*,s.class_id,s.student_id,s.worksheet_title,s.subject,u.name AS student_name
+        sql = """SELECT e.*,s.class_id,s.student_id,s.worksheet_title,s.subject,s.submission_date,
+                        u.name AS student_name,(SELECT name FROM classes WHERE id=s.class_id) AS class_name
                  FROM evaluations e JOIN submissions s ON s.id=e.submission_id
                  JOIN users u ON u.id=s.student_id
                  JOIN class_memberships m ON m.class_id=s.class_id
                  WHERE e.id=? AND m.user_id=? AND s.center_id=? AND (u.active<>0 OR u.name<>?)"""
         execute = conn.lock_row if lock else conn.execute
-        return get_or_404(execute(sql, (evaluation_id, user["id"], user["center_id"], UNKNOWN_NAME)).fetchone(),
+        return get_or_404(execute(sql + TEACHER_SUBJECT_SCOPE, (evaluation_id, user["id"], user["center_id"], UNKNOWN_NAME)).fetchone(),
                           "Evaluation not found")
 
     def final_question_marks(conn, row, ai):
@@ -199,14 +216,24 @@ def create_app(settings=None):
                  {item["question_id"]: item["awarded_marks"] for item in ai["items"]})
         return marks if math.isclose(math.fsum(marks.values()), row["final_score"], rel_tol=1e-7, abs_tol=1e-6) else None
 
-    def review_detail(conn, row):
+    def final_question_feedback(conn, row):
+        snapshot = conn.execute("""SELECT feedback_json FROM teacher_question_feedback
+            WHERE evaluation_id=? AND revision<=? ORDER BY revision DESC LIMIT 1""",
+            (row["id"], row["revision"])).fetchone()
+        return json.loads(snapshot["feedback_json"]) if snapshot else {}
+
+    def review_detail(conn, row, *, audit=True):
         result = dict(row)
         result["ai_raw_json"] = json.loads(result["ai_raw_json"])
         result["final_question_marks"] = final_question_marks(conn, row, result["ai_raw_json"])
+        result["final_question_feedback"] = final_question_feedback(conn, row)
         key = json.loads(conn.execute("SELECT key_json FROM parsed_keys WHERE id=?",
                                       (row["parsed_key_id"],)).fetchone()["key_json"])
         result["question_types"] = {item["question_id"]: item["question_type"] for item in key["items"]}
         result["question_summaries"] = {item["question_id"]: item["question_summary"] for item in key["items"]}
+        result.pop("ai_hash", None)
+        if not audit:
+            return result
         result["question_review_history"] = [
             {"revision": snap["revision"], "marks": json.loads(snap["marks_json"])} for snap in conn.execute(
                 "SELECT revision,marks_json FROM teacher_question_reviews WHERE evaluation_id=? AND revision<=? ORDER BY revision",
@@ -220,7 +247,6 @@ def create_app(settings=None):
         result["grading_guidance"] = ({"snapshot_id": context["snapshot_id"], "rules_hash": context["rules_hash"],
                                        "grader_version": context["grader_version"], "rules": json.loads(context["rules_json"])}
                                       if context else None)
-        result.pop("ai_hash", None)
         return result
 
     @app.get("/health")
@@ -233,6 +259,64 @@ def create_app(settings=None):
     @app.get("/upload", response_class=HTMLResponse)
     def upload_page():
         return HTMLResponse((__import__("pathlib").Path(__file__).parent / "student_upload.html").read_text(encoding="utf-8"))
+
+    def web_teacher(request):
+        user = session_user(request.cookies.get(TEACHER_COOKIE))
+        return user if user and user["role"] == "TEACHER" else None
+
+    def require_web_teacher(request: Request):
+        user = web_teacher(request)
+        if not user:
+            raise HTTPException(401, "Sign in to continue", headers=NO_STORE)
+        return user
+
+    def web_review_writer(request: Request, user=Depends(require_web_teacher)):
+        if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
+            raise HTTPException(415, "Use JSON to save the review")
+        return user
+
+    @app.get("/", include_in_schema=False)
+    def teacher_login_page(request: Request):
+        if web_teacher(request):
+            return RedirectResponse("/teacher", status_code=303, headers=NO_STORE)
+        return FileResponse(Path(__file__).with_name("teacher_login.html"), media_type="text/html", headers=NO_STORE)
+
+    @app.get("/teacher", include_in_schema=False)
+    def teacher_queue_page(request: Request):
+        if not web_teacher(request):
+            return RedirectResponse("/", status_code=303, headers=NO_STORE)
+        return FileResponse(Path(__file__).with_name("teacher_queue.html"), media_type="text/html", headers=NO_STORE)
+
+    @app.get("/teacher/review/{evaluation_id}", include_in_schema=False)
+    def teacher_review_page(evaluation_id: str, request: Request):
+        user = web_teacher(request)
+        if not user:
+            return RedirectResponse("/", status_code=303, headers=NO_STORE)
+        with database.connect() as conn:
+            teacher_evaluation(conn, evaluation_id, user)
+        return FileResponse(Path(__file__).with_name("teacher_review.html"), media_type="text/html", headers=NO_STORE)
+
+    @app.post("/teacher/web/login", include_in_schema=False)
+    def teacher_web_login(request: Request, body: TeacherWebLogin):
+        if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
+            raise HTTPException(415, "Use JSON to sign in")
+        result = start_session(body.username, body.password, teacher_only=True)
+        response = Response(status_code=204, headers=NO_STORE)
+        local_http = request.url.scheme == "http" and request.url.hostname in {"localhost", "127.0.0.1", "::1"}
+        response.set_cookie(TEACHER_COOKIE, result["access_token"], max_age=settings.session_ttl_hours * 3600,
+                            httponly=True, secure=not local_http, samesite="strict")
+        return response
+
+    @app.post("/teacher/web/logout", include_in_schema=False)
+    def teacher_web_logout(request: Request):
+        if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
+            raise HTTPException(415, "Use JSON to sign out")
+        if web_teacher(request):
+            with database.connect(write=True) as conn:
+                conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash(request.cookies[TEACHER_COOKIE]),))
+        response = Response(status_code=204, headers=NO_STORE)
+        response.delete_cookie(TEACHER_COOKIE)
+        return response
 
     def upload_center(conn, center_id):
         if not center_id:
@@ -341,18 +425,26 @@ def create_app(settings=None):
             raise HTTPException(409 if response.status_code in (409, 412) else 502, "Storage upload failed")
         return {"page_number": page_number, "uploaded": True}
 
-    @app.post("/auth/login")
-    def login(body: Login):
+    def start_session(identifier, password, *, teacher_only=False):
+        identifier = identifier.strip().lower()
         with database.connect(write=True) as conn:
-            user = conn.execute("SELECT * FROM users WHERE email=? AND active=1",
-                                (body.email.strip().lower(),)).fetchone()
-            if user is None or not verify_password(body.password, user["password_hash"]):
-                raise HTTPException(401, "Invalid email or password")
+            sql = """SELECT u.id,u.role,u.password_hash FROM users u
+                     LEFT JOIN teacher_usernames t ON t.user_id=u.id
+                     WHERE (u.email=? OR t.username=?) AND u.active=1"""
+            if teacher_only:
+                sql += " AND u.role='TEACHER'"
+            user = conn.execute(sql, (identifier, identifier)).fetchone()
+            if user is None or not verify_password(password, user["password_hash"]):
+                raise HTTPException(401, "Invalid sign-in details")
             token = secrets.token_urlsafe(48)
             expires = expiry(settings.session_ttl_hours * 3600)
             conn.execute("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)",
                          (token_hash(token), user["id"], expires))
         return {"access_token": token, "token_type": "bearer", "expires_at": expires, "role": user["role"]}
+
+    @app.post("/auth/login")
+    def login(body: Login):
+        return start_session(body.email, body.password)
 
     @app.get("/auth/me")
     def me(user=Depends(current_user)):
@@ -401,15 +493,28 @@ def create_app(settings=None):
     def list_teachers(user=Depends(admin)):
         with database.connect() as conn:
             teachers = [dict(row) for row in conn.execute(
-                "SELECT id,name,email FROM users WHERE center_id=? AND role='TEACHER' AND active=1 ORDER BY name",
+                """SELECT u.id,u.name,t.username,
+                   CASE WHEN u.email=u.id || '@teacher.invalid' THEN NULL ELSE u.email END AS email
+                   FROM users u LEFT JOIN teacher_usernames t ON t.user_id=u.id
+                   WHERE u.center_id=? AND u.role='TEACHER' AND u.active=1 ORDER BY u.name""",
                 (user["center_id"],)).fetchall()]
-            assignments = conn.execute("""SELECT m.user_id,m.class_id FROM class_memberships m
+            assignments = conn.execute("""SELECT m.user_id,m.class_id,t.subject FROM class_memberships m
                 JOIN users u ON u.id=m.user_id JOIN classes c ON c.id=m.class_id
-                WHERE u.center_id=? AND c.center_id=? AND u.role='TEACHER'""",
+                LEFT JOIN teacher_class_subjects t ON t.user_id=m.user_id AND t.class_id=m.class_id
+                WHERE u.center_id=? AND c.center_id=? AND u.role='TEACHER' ORDER BY c.name,t.subject""",
                 (user["center_id"], user["center_id"])).fetchall()
         for item in teachers:
-            item["class_ids"] = [row["class_id"] for row in assignments if row["user_id"] == item["id"]]
+            item["assignments"] = [{"class_id": row["class_id"], "subject": row["subject"]}
+                                   for row in assignments if row["user_id"] == item["id"]]
+            item["class_ids"] = list(dict.fromkeys(row["class_id"] for row in item["assignments"]))
         return teachers
+
+    def set_teacher_username(conn, teacher_id, username):
+        conn.execute("DELETE FROM teacher_usernames WHERE user_id=?", (teacher_id,))
+        inserted = conn.execute("""INSERT INTO teacher_usernames(user_id,username) VALUES(?,?)
+                                   ON CONFLICT(username) DO NOTHING""", (teacher_id, username))
+        if inserted.rowcount != 1:
+            raise HTTPException(409, "This username is already in use")
 
     @app.post("/admin/teachers", status_code=201)
     def create_teacher(body: TeacherCreate, user=Depends(admin)):
@@ -419,21 +524,47 @@ def create_app(settings=None):
             validate_class_ids(conn, body.class_ids, user["center_id"])
             inserted = conn.execute("""INSERT INTO users(id,center_id,email,name,password_hash,role,active)
                 VALUES(?,?,?,?,?,'TEACHER',1) ON CONFLICT(email) DO NOTHING""",
-                (uid, user["center_id"], body.email, body.name, password_hash))
+                (uid, user["center_id"], body.email or f"{uid}@teacher.invalid", body.name, password_hash))
             if inserted.rowcount != 1:
                 raise HTTPException(409, "An account with this email already exists")
+            if body.username is not None:
+                set_teacher_username(conn, uid, body.username)
             for class_id in body.class_ids:
                 conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (class_id, uid))
-        return {"id": uid, "name": body.name, "email": body.email, "class_ids": body.class_ids}
+        return {"id": uid, "name": body.name, "email": body.email, "username": body.username, "class_ids": body.class_ids}
+
+    def lock_teacher(conn, teacher_id, center_id):
+        get_or_404(conn.lock_row("SELECT id FROM users WHERE id=? AND center_id=? AND role='TEACHER' AND active=1",
+                                 (teacher_id, center_id)).fetchone(), "Teacher not found")
+
+    @app.put("/admin/teachers/{teacher_id}/assignments")
+    def update_teacher_profile(teacher_id: str, body: TeacherProfileUpdate, user=Depends(admin)):
+        class_ids = list(dict.fromkeys(assignment.class_id for assignment in body.assignments))
+        with database.connect(write=True) as conn:
+            lock_teacher(conn, teacher_id, user["center_id"])
+            validate_class_ids(conn, class_ids, user["center_id"])
+            if body.username is not None:
+                set_teacher_username(conn, teacher_id, body.username)
+            conn.execute("DELETE FROM class_memberships WHERE user_id=?", (teacher_id,))
+            for class_id in class_ids:
+                conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (class_id, teacher_id))
+            for assignment in body.assignments:
+                if assignment.subject is not None:
+                    conn.execute("""INSERT INTO teacher_class_subjects(class_id,user_id,subject,subject_key)
+                        VALUES(?,?,?,?)""", (assignment.class_id, teacher_id, assignment.subject, assignment.subject.lower()))
+        return {"id": teacher_id, "assignments": [a.model_dump() for a in body.assignments]}
 
     @app.put("/admin/teachers/{teacher_id}/classes")
     def assign_teacher(teacher_id: str, body: TeacherAssignments, user=Depends(admin)):
         with database.connect(write=True) as conn:
-            get_or_404(conn.lock_row("SELECT id FROM users WHERE id=? AND center_id=? AND role='TEACHER' AND active=1",
-                                     (teacher_id, user["center_id"])).fetchone(), "Teacher not found")
+            lock_teacher(conn, teacher_id, user["center_id"])
             validate_class_ids(conn, body.class_ids, user["center_id"])
-            conn.execute("DELETE FROM class_memberships WHERE user_id=?", (teacher_id,))
-            for class_id in body.class_ids:
+            current = {row["class_id"] for row in conn.execute(
+                "SELECT class_id FROM class_memberships WHERE user_id=?", (teacher_id,)).fetchall()}
+            requested = set(body.class_ids)
+            for class_id in current - requested:
+                conn.execute("DELETE FROM class_memberships WHERE user_id=? AND class_id=?", (teacher_id, class_id))
+            for class_id in requested - current:
                 conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (class_id, teacher_id))
         return {"id": teacher_id, "class_ids": body.class_ids}
 
@@ -538,7 +669,7 @@ def create_app(settings=None):
             key = json.loads(conn.execute("SELECT key_json FROM parsed_keys WHERE id=?",
                                           (row.pop("parsed_key_id"),)).fetchone()["key_json"])
             summaries = {item["question_id"]: item["question_summary"] for item in key["items"]}
-            row["questions"] = report_questions(ai, marks, summaries)
+            row["questions"] = report_questions(ai, marks, summaries, final_question_feedback(conn, row))
             row.pop("id")
             row.pop("revision")
             row["question_marks"] = ([{"question_id": item["question_id"], "final_marks": marks[item["question_id"]],
@@ -899,19 +1030,31 @@ def create_app(settings=None):
             finish_batch(conn, batch_id)
         return {"status": "FAILED", "failure_code": body.failure_code}
 
-    @app.get("/teacher/evaluations")
-    def teacher_list(class_id: str | None = None, user=Depends(teacher)):
+    def teacher_queue(user, class_id=None):
         sql = """SELECT e.id,e.submission_id,e.ai_score,e.final_score,e.max_score,e.ai_needs_review,
-                        e.approval_status,e.revision,s.worksheet_title,s.subject,s.class_id,u.name AS student_name
+                        e.approval_status,e.revision,s.worksheet_title,s.subject,s.class_id,u.name AS student_name,
+                        c.name AS class_name,s.submission_date
                  FROM evaluations e JOIN submissions s ON s.id=e.submission_id
                  JOIN class_memberships m ON m.class_id=s.class_id JOIN users u ON u.id=s.student_id
-                 WHERE m.user_id=? AND s.center_id=? AND (u.active<>0 OR u.name<>?)"""
+                 JOIN classes c ON c.id=s.class_id
+                 WHERE m.user_id=? AND s.center_id=? AND (u.active<>0 OR u.name<>?)""" + TEACHER_SUBJECT_SCOPE
         params = [user["id"], user["center_id"], UNKNOWN_NAME]
         if class_id is not None:
             sql += " AND s.class_id=?"
             params.append(class_id)
         with database.connect() as conn:
             return [dict(row) for row in conn.execute(sql + " ORDER BY e.created_at DESC", params).fetchall()]
+
+    @app.get("/teacher/evaluations")
+    def teacher_list(class_id: str | None = None, user=Depends(teacher)):
+        return teacher_queue(user, class_id)
+
+    @app.get("/teacher/web/queue", include_in_schema=False)
+    def teacher_web_queue(request: Request):
+        user = web_teacher(request)
+        if not user:
+            raise HTTPException(401, "Sign in to see your review queue", headers=NO_STORE)
+        return JSONResponse({"teacher_name": user["name"], "evaluations": teacher_queue(user)}, headers=NO_STORE)
 
     @app.get("/teacher/evaluations/{evaluation_id}")
     def teacher_detail(evaluation_id: str, user=Depends(teacher)):
@@ -923,6 +1066,29 @@ def create_app(settings=None):
                 "SELECT * FROM teacher_overrides WHERE evaluation_id=? ORDER BY revision", (evaluation_id,)
             ).fetchall()]
         return result
+
+    @app.get("/teacher/web/review/{evaluation_id}", include_in_schema=False)
+    def teacher_web_detail(evaluation_id: str, user=Depends(require_web_teacher)):
+        with database.connect() as conn:
+            row = teacher_evaluation(conn, evaluation_id, user)
+            detail = review_detail(conn, row, audit=False)
+            result = {key: detail[key] for key in (
+                "id", "revision", "approval_status", "student_name", "class_name", "subject", "worksheet_title",
+                "submission_date", "final_score", "max_score", "final_remarks", "ai_needs_review",
+                "question_types", "question_summaries", "final_question_marks", "final_question_feedback",
+            )}
+            result["questions"] = detail["ai_raw_json"]["items"]
+            result["pages"] = download_urls(conn, row["submission_id"])
+        return JSONResponse(result, headers=NO_STORE)
+
+    @app.get("/teacher/review/{evaluation_id}/report", include_in_schema=False)
+    def teacher_web_report(evaluation_id: str, user=Depends(require_web_teacher)):
+        with database.connect() as conn:
+            row = teacher_evaluation(conn, evaluation_id, user)
+            if row["approval_status"] != "APPROVED":
+                raise HTTPException(404, "Approved report is not available", headers=NO_STORE)
+            detail = review_detail(conn, row, audit=False)
+        return HTMLResponse(render_report(detail, {"student_name": row["student_name"]}), headers=NO_STORE)
 
     @app.put("/teacher/evaluations/{evaluation_id}/override")
     def override(evaluation_id: str, body: OverrideRequest, user=Depends(teacher)):
@@ -944,45 +1110,60 @@ def create_app(settings=None):
             )
         return {"evaluation_id": evaluation_id, "revision": revision, "approval_status": "PENDING_REVIEW"}
 
+    def save_question_review(conn, row, body, user):
+        ai = json.loads(row["ai_raw_json"])
+        items = {item["question_id"]: item for item in ai["items"]}
+        marks = {item.question_id: item.final_marks for item in body.marks}
+        if len(marks) != len(body.marks) or set(marks) != set(items):
+            raise HTTPException(422, "Supply one mark for every existing question")
+        if body.question_feedback is not None and body.question_feedback.keys() - items.keys():
+            raise HTTPException(422, "Feedback includes a question outside this evaluation")
+        key = json.loads(conn.execute("SELECT key_json FROM parsed_keys WHERE id=?",
+                                      (row["parsed_key_id"],)).fetchone()["key_json"])
+        true_false = {item["question_id"] for item in key["items"] if item["question_type"] == "true_false"}
+        for qid, mark in marks.items():
+            if mark > items[qid]["max_marks"]:
+                raise HTTPException(422, f"Question {qid}: marks exceed maximum")
+            if qid in true_false and mark not in (0, 1):
+                raise HTTPException(422, f"Question {qid}: True/False marks must be 0 or 1")
+        reason = body.reason.strip()
+        if not reason:
+            raise HTTPException(422, "Enter a reason for changes")
+        score = math.fsum(marks.values())
+        if math.isclose(score, row["max_score"], rel_tol=1e-7, abs_tol=1e-6):
+            score = row["max_score"]
+        if score > row["max_score"]:
+            raise HTTPException(422, "Final score exceeds maximum")
+        evaluation_id, revision, timestamp = row["id"], row["revision"] + 1, now()
+        conn.execute("""UPDATE evaluations SET final_score=?,final_remarks=?,revision=?,updated_at=?,
+                        approval_status='PENDING_REVIEW',approved_at=NULL,approved_by=NULL WHERE id=?""",
+                     (score, body.final_remarks, revision, timestamp, evaluation_id))
+        conn.execute("""INSERT INTO teacher_overrides(id,evaluation_id,teacher_id,revision,action,previous_score,new_score,
+                      previous_remarks,new_remarks,reason,created_at) VALUES(?,?,?,?,'OVERRIDE',?,?,?,?,?,?)""",
+                     (new_id(), evaluation_id, user["id"], revision, row["final_score"], score,
+                      row["final_remarks"], body.final_remarks, reason, timestamp))
+        conn.execute("INSERT INTO teacher_question_reviews(evaluation_id,revision,marks_json) VALUES(?,?,?)",
+                     (evaluation_id, revision, canonical(marks)))
+        if body.question_feedback is not None:
+            feedback = {qid: note.strip() for qid, note in body.question_feedback.items() if note.strip()}
+            conn.execute("INSERT INTO teacher_question_feedback(evaluation_id,revision,feedback_json) VALUES(?,?,?)",
+                         (evaluation_id, revision, canonical(feedback)))
+        return {**row, "revision": revision, "final_score": score, "final_remarks": body.final_remarks,
+                "approval_status": "PENDING_REVIEW"}
+
     @app.put("/teacher/evaluations/{evaluation_id}/question-review")
     def question_review(evaluation_id: str, body: QuestionReviewRequest, user=Depends(teacher)):
         with database.connect(write=True) as conn:
             row = teacher_evaluation(conn, evaluation_id, user, lock=True)
             if row["revision"] != body.revision:
                 raise HTTPException(409, "Evaluation changed; refresh before editing")
-            ai = json.loads(row["ai_raw_json"])
-            items = {item["question_id"]: item for item in ai["items"]}
-            marks = {item.question_id: item.final_marks for item in body.marks}
-            if len(marks) != len(body.marks) or set(marks) != set(items):
-                raise HTTPException(422, "Supply one mark for every existing question")
-            key = json.loads(conn.execute("SELECT key_json FROM parsed_keys WHERE id=?",
-                                          (row["parsed_key_id"],)).fetchone()["key_json"])
-            true_false = {item["question_id"] for item in key["items"] if item["question_type"] == "true_false"}
-            for qid, mark in marks.items():
-                if mark > items[qid]["max_marks"]:
-                    raise HTTPException(422, f"Question {qid}: marks exceed maximum")
-                if qid in true_false and mark not in (0, 1):
-                    raise HTTPException(422, f"Question {qid}: True/False marks must be 0 or 1")
-            reason = body.reason.strip()
-            if not reason:
-                raise HTTPException(422, "Enter a reason for changes")
-            score = math.fsum(marks.values())
-            if math.isclose(score, row["max_score"], rel_tol=1e-7, abs_tol=1e-6):
-                score = row["max_score"]
-            if score > row["max_score"]:
-                raise HTTPException(422, "Final score exceeds maximum")
-            revision, timestamp = body.revision + 1, now()
-            conn.execute("""UPDATE evaluations SET final_score=?,final_remarks=?,revision=?,updated_at=?,
-                            approval_status='PENDING_REVIEW',approved_at=NULL,approved_by=NULL WHERE id=?""",
-                         (score, body.final_remarks, revision, timestamp, evaluation_id))
-            conn.execute("""INSERT INTO teacher_overrides(id,evaluation_id,teacher_id,revision,action,previous_score,new_score,
-                          previous_remarks,new_remarks,reason,created_at) VALUES(?,?,?,?,'OVERRIDE',?,?,?,?,?,?)""",
-                         (new_id(), evaluation_id, user["id"], revision, row["final_score"], score,
-                          row["final_remarks"], body.final_remarks, reason, timestamp))
-            conn.execute("INSERT INTO teacher_question_reviews(evaluation_id,revision,marks_json) VALUES(?,?,?)",
-                         (evaluation_id, revision, canonical(marks)))
-        return {"evaluation_id": evaluation_id, "revision": revision, "final_score": score,
-                "approval_status": "PENDING_REVIEW"}
+            result = save_question_review(conn, row, body, user)
+        return {"evaluation_id": evaluation_id, "revision": result["revision"], "final_score": result["final_score"],
+                "approval_status": result["approval_status"]}
+
+    @app.put("/teacher/web/review/{evaluation_id}", include_in_schema=False)
+    def teacher_web_save(evaluation_id: str, body: QuestionReviewRequest, user=Depends(web_review_writer)):
+        return JSONResponse(question_review(evaluation_id, body, user), headers=NO_STORE)
 
     @app.post("/teacher/evaluations/{evaluation_id}/improvement-feedback", status_code=201)
     def improvement_feedback(evaluation_id: str, body: ImprovementFeedbackRequest, user=Depends(teacher)):
@@ -1018,23 +1199,38 @@ def create_app(settings=None):
     def approve(evaluation_id: str, body: ApproveRequest, user=Depends(teacher)):
         with database.connect(write=True) as conn:
             row = teacher_evaluation(conn, evaluation_id, user, lock=True)
-            if row["approval_status"] == "APPROVED" and row["revision"] == body.revision:
-                return {"evaluation_id": evaluation_id, "revision": body.revision, "approval_status": "APPROVED"}
             if row["revision"] != body.revision:
                 raise HTTPException(409, "Evaluation changed; refresh before approval")
-            if row["ai_needs_review"] and not body.review_confirmed:
-                raise HTTPException(422, "Confirm that all flagged answers have been reviewed")
-            revision, timestamp = body.revision + 1, now()
-            conn.execute("""UPDATE evaluations SET approval_status='APPROVED',approved_by=?,approved_at=?,
-                            revision=?,updated_at=? WHERE id=?""",
-                         (user["id"], timestamp, revision, timestamp, evaluation_id))
-            conn.execute(
-                """INSERT INTO teacher_overrides(id,evaluation_id,teacher_id,revision,action,previous_score,new_score,
-                          previous_remarks,new_remarks,reason,created_at) VALUES(?,?,?,?,'APPROVE',?,?,?,?,?,?)""",
-                (new_id(), evaluation_id, user["id"], revision, row["final_score"], row["final_score"],
-                 row["final_remarks"], row["final_remarks"], "Teacher approved publication", timestamp),
-            )
+            return approve_review(conn, row, user, body.review_confirmed)
+
+    def approve_review(conn, row, user, review_confirmed):
+        evaluation_id, revision = row["id"], row["revision"]
+        if row["approval_status"] == "APPROVED":
+            return {"evaluation_id": evaluation_id, "revision": revision, "approval_status": "APPROVED"}
+        if row["ai_needs_review"] and not review_confirmed:
+            raise HTTPException(422, "Confirm that all flagged answers have been reviewed")
+        revision, timestamp = revision + 1, now()
+        conn.execute("""UPDATE evaluations SET approval_status='APPROVED',approved_by=?,approved_at=?,
+                        revision=?,updated_at=? WHERE id=?""",
+                     (user["id"], timestamp, revision, timestamp, evaluation_id))
+        conn.execute("""INSERT INTO teacher_overrides(id,evaluation_id,teacher_id,revision,action,previous_score,new_score,
+                      previous_remarks,new_remarks,reason,created_at) VALUES(?,?,?,?,'APPROVE',?,?,?,?,?,?)""",
+                     (new_id(), evaluation_id, user["id"], revision, row["final_score"], row["final_score"],
+                      row["final_remarks"], row["final_remarks"], "Teacher approved publication", timestamp))
         return {"evaluation_id": evaluation_id, "revision": revision, "approval_status": "APPROVED"}
+
+    @app.post("/teacher/web/review/{evaluation_id}/publish", include_in_schema=False)
+    def teacher_web_publish(evaluation_id: str, body: WebPublishRequest, user=Depends(web_review_writer)):
+        with database.connect(write=True) as conn:
+            row = teacher_evaluation(conn, evaluation_id, user, lock=True)
+            if row["revision"] != body.revision:
+                raise HTTPException(409, "Evaluation changed; refresh before approval")
+            if body.changes is not None:
+                row = save_question_review(conn, row, body.changes, user)
+            elif row["approval_status"] != "APPROVED" and final_question_marks(conn, row, json.loads(row["ai_raw_json"])) is None:
+                raise HTTPException(422, "Review and enter every question mark before publishing")
+            result = approve_review(conn, row, user, body.review_confirmed)
+        return JSONResponse(result, headers=NO_STORE)
 
     return app
 

@@ -22,6 +22,18 @@ CREATE TABLE IF NOT EXISTS class_memberships (
     user_id TEXT NOT NULL REFERENCES users(id),
     PRIMARY KEY (class_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS teacher_usernames (
+    user_id TEXT PRIMARY KEY REFERENCES users(id),
+    username TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS teacher_class_subjects (
+    class_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    subject_key TEXT NOT NULL,
+    PRIMARY KEY (class_id, user_id, subject_key),
+    FOREIGN KEY (class_id, user_id) REFERENCES class_memberships(class_id, user_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id),
@@ -133,6 +145,13 @@ CREATE TABLE IF NOT EXISTS teacher_question_reviews (
     marks_json TEXT NOT NULL,
     PRIMARY KEY (evaluation_id, revision),
     FOREIGN KEY (evaluation_id, revision) REFERENCES teacher_overrides(evaluation_id, revision)
+);
+CREATE TABLE IF NOT EXISTS teacher_question_feedback (
+    evaluation_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    feedback_json TEXT NOT NULL,
+    PRIMARY KEY (evaluation_id, revision),
+    FOREIGN KEY (evaluation_id, revision) REFERENCES teacher_question_reviews(evaluation_id, revision)
 );
 CREATE TABLE IF NOT EXISTS ai_improvement_feedback (
     id TEXT PRIMARY KEY,

@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Worksheet review · ALC Learn</title>
+<style>
+  :root{font:16px/1.5 "Segoe UI",system-ui,sans-serif;color:#211d35;background:#f5f5fa;--accent:#5d46c6;--muted:#666379;--border:#e4e1ee}
+  *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0}a{color:var(--accent);font-weight:650}.bar,main{max-width:1340px;padding:16px 24px;margin:auto}.top{background:#29213f;color:white}.bar{display:flex;align-items:center;justify-content:space-between;gap:16px}.bar a{color:#f0ebff;text-decoration:none}.brand{font-weight:750}
+  main{padding-top:24px}.intro{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;margin-bottom:16px}h1,h2,h3,p{margin:0}h1{font-size:clamp(1.6rem,4vw,2.4rem);line-height:1.15;letter-spacing:-.04em;overflow-wrap:anywhere}h2{font-size:1.13rem}h3{font-size:.9rem}.muted,.meta{color:var(--muted)}.meta{margin-top:5px;overflow-wrap:anywhere}.pill{display:inline-block;border-radius:999px;background:#efeaff;color:#4b36a6;padding:4px 10px;font-size:.8rem;font-weight:700;white-space:nowrap}.pill.published{background:#e7f5ef;color:#23664e}.pill.flag{background:#fff1d7;color:#875400}
+  .layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.07fr);gap:18px;align-items:start}.card{min-width:0;background:white;border:1px solid var(--border);border-radius:16px;padding:16px}.photos{position:sticky;top:12px}.card-head,.tools,.action-row,.summary-meta,.jump{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.card-head{justify-content:space-between;margin-bottom:12px}.card-head .muted{font-size:.86rem}.tools{margin-bottom:10px}.tools a{margin-left:auto}.stage{position:relative;display:grid;place-items:center;height:clamp(310px,66vh,730px);overflow:hidden;background:#edeaf4;border-radius:10px}.stage img{grid-area:1/1;object-fit:contain}.stage p{color:var(--muted);text-align:center;padding:14px}.stage img[hidden]{display:none}.photo-error{font-size:.88rem;color:#922d3a;margin-top:9px}.jump{display:none}
+  button,select,input,textarea{font:inherit;color:inherit;border:1px solid var(--border);border-radius:8px;background:white}button,select{min-height:40px;padding:6px 11px}button{cursor:pointer;font-weight:650;color:var(--accent)}button:disabled{opacity:.58;cursor:default}.primary{background:var(--accent);color:white;border-color:var(--accent)}button:focus-visible,a:focus-visible,summary:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #a99aec;outline-offset:2px}.score{font-weight:750;color:var(--accent)}
+  .question{border:1px solid var(--border);border-radius:11px;margin-top:9px;overflow:hidden}.question summary{display:flex;justify-content:space-between;align-items:center;gap:10px;cursor:pointer;padding:11px 13px;font-weight:680;background:#fbfaff;list-style:none}.question summary::-webkit-details-marker{display:none}.summary-title{min-width:0;overflow-wrap:anywhere}.question summary::after{content:'›';font-size:1.3rem;color:var(--muted)}.question[open] summary::after{transform:rotate(90deg)}.summary-meta{margin-left:auto;justify-content:flex-end;white-space:nowrap}.question-body{padding:13px;display:grid;gap:11px}.answers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.answer,.ai-note,.flag-note{background:#f6f4fa;border-radius:8px;padding:9px 11px}.expected{background:#edf5ef}.flag-note{background:#fff4df;color:#78500b}.answer p,.ai-note p,.flag-note p{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.9rem}
+  .field{display:grid;gap:5px;font-weight:650}.field input,.field textarea,.field select{width:100%;padding:8px 10px;font-weight:400}.field textarea{resize:vertical;min-height:65px}.mark{max-width:180px}.review-fields{display:grid;gap:11px;border-top:1px solid var(--border);margin-top:17px;padding-top:15px}.action-row{justify-content:flex-end;margin-top:13px}.report-link{margin-right:auto}.save-message{min-height:1.5em;font-size:.9rem;margin-top:9px}.error{color:#922d3a}.success{color:#23664e}.confirmation{display:flex;align-items:flex-start;gap:8px}.confirmation input{width:17px;height:17px;accent-color:var(--accent);margin-top:4px}.legacy,.publication-hint{font-size:.88rem;margin-bottom:10px}
+  @media(max-width:880px){.layout{grid-template-columns:1fr}.photos{position:static}.stage{height:clamp(260px,48vh,520px)}.jump{display:flex;margin-bottom:12px}.bar,main{padding-left:14px;padding-right:14px}.card{padding:13px}}
+  @media(max-width:420px){.intro{display:block}.intro .pill{margin-top:8px}.answers{grid-template-columns:1fr}.tools a{margin-left:0}.summary-meta .flag{font-size:.72rem}.question summary{padding:10px}}
+</style>
+</head>
+<body>
+<header class="top"><div class="bar"><span class="brand">ALC Learn</span><a href="/teacher">← Review queue</a></div></header>
+<main>
+  <div class="intro"><div><h1 id="title">Worksheet review</h1><p id="metadata" class="meta"></p></div><span id="approval" class="pill" hidden></span></div>
+  <p id="loading" role="status">Loading worksheet…</p>
+  <nav id="jump" class="jump" hidden aria-label="Review sections"><a href="#photos">Original photos</a><a href="#marks">Question marks</a></nav>
+  <div id="review" class="layout" hidden>
+    <section id="photos" class="card photos" aria-labelledby="photo-title">
+      <div class="card-head"><h2 id="photo-title">Original photos</h2><span id="photo-count" class="muted"></span></div>
+      <div id="photo-controls" class="tools" hidden>
+        <button id="previous" type="button" aria-label="Previous page">‹</button>
+        <select id="page-select" aria-label="Worksheet page"></select>
+        <button id="next" type="button" aria-label="Next page">›</button>
+        <button id="rotate" type="button">Rotate</button>
+        <a id="original" target="_blank" rel="noopener noreferrer">Open full size ↗</a>
+      </div>
+      <div id="photo-stage" class="stage"><p id="photo-state" role="status"></p><img id="photo" alt="" hidden></div>
+      <div id="photo-error" class="photo-error" hidden><span>The photo link may have expired.</span> <button id="reload-photos" type="button">Reload photos</button></div>
+    </section>
+    <form id="marks" class="card" novalidate>
+      <div class="card-head"><h2>Question marks</h2><span id="total" class="score" aria-live="polite"></span></div>
+      <p id="legacy" class="muted legacy" hidden>Review each mark. The saved total came from an earlier overall adjustment.</p>
+      <div id="questions"></div>
+      <div class="review-fields">
+        <label class="field">Overall feedback for the student<textarea id="remarks" maxlength="20000" rows="3"></textarea></label>
+        <label class="field">Reason for changes <span class="muted">Internal review record</span><input id="reason" maxlength="2000"></label>
+        <label id="flag-confirm" class="confirmation" hidden><input id="confirmed" type="checkbox">I have reviewed all flagged answers.</label>
+        <p id="publication-hint" class="muted publication-hint" hidden>Saving edits returns this report to review. Approve &amp; publish applies your edits to the published report.</p>
+      </div>
+      <div class="action-row">
+        <a id="report" class="report-link" target="_blank" rel="noopener" hidden>Open approved report ↗</a>
+        <button id="save" type="submit" disabled>Save changes</button>
+        <button id="publish" class="primary" type="submit" disabled>Approve &amp; publish</button>
+      </div>
+      <p id="message" class="save-message" role="status"></p>
+    </form>
+  </div>
+</main>
+<template id="question-template">
+  <details class="question">
+    <summary><span class="summary-title"></span><span class="summary-meta"><span class="pill flag" hidden>Flagged</span><span class="score"></span></span></summary>
+    <div class="question-body">
+      <div class="answers"><div class="answer"><h3>Student answer</h3><p class="student-answer"></p></div><div class="answer expected"><h3>Expected answer</h3><p class="expected-answer"></p></div></div>
+      <div class="ai-note"><h3>AI assessment</h3><p></p></div>
+      <div class="flag-note" hidden><h3>Reason flagged</h3><p></p></div>
+      <label class="field mark"><span class="mark-label"></span><span class="mark-control"></span></label>
+      <label class="field"><span class="feedback-label">Feedback for the student</span><textarea maxlength="4000" rows="2"></textarea></label>
+    </div>
+  </details>
+</template>
+<script>
+  const $ = id => document.getElementById(id);
+  const route = location.pathname.replace(/\/$/, '');
+  const api = '/teacher/web/review/' + route.split('/').pop();
+  const photo = $('photo');
+  let detail, entries = [], index = 0, angle = 0, busy = false;
+  let sessionExpired = false;
+  $('report').href = route + '/report';
+  const format = new Intl.NumberFormat(undefined, {maximumFractionDigits: 6}).format;
+  const message = (text, kind = '') => {
+    $('message').textContent = text;
+    $('message').className = 'save-message ' + kind;
+  };
+
+  async function request(path, options) {
+    const response = await fetch(path, options);
+    if (response.status === 401) {
+      sessionExpired = true;
+      location.assign('/');
+      throw new Error('Your session expired. Sign in again.');
+    }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'The request could not be completed.');
+    return result;
+  }
+
+  function fitPhoto() {
+    if (!photo.naturalWidth) return;
+    const stage = $('photo-stage');
+    const rotated = angle % 180 !== 0;
+    const displayedWidth = rotated ? photo.naturalHeight : photo.naturalWidth;
+    const displayedHeight = rotated ? photo.naturalWidth : photo.naturalHeight;
+    const scale = Math.min(stage.clientWidth / displayedWidth, stage.clientHeight / displayedHeight);
+    photo.style.width = (photo.naturalWidth * scale) + 'px';
+    photo.style.height = (photo.naturalHeight * scale) + 'px';
+    photo.style.transform = 'rotate(' + angle + 'deg)';
+  }
+  new ResizeObserver(fitPhoto).observe($('photo-stage'));
+  photo.addEventListener('load', () => {
+    photo.hidden = false;
+    $('photo-state').hidden = true;
+    fitPhoto();
+  });
+  photo.addEventListener('error', () => {
+    photo.hidden = true;
+    $('photo-state').hidden = false;
+    $('photo-state').textContent = 'Could not load this photo.';
+    $('photo-error').hidden = false;
+  });
+  function showPhoto(pageIndex) {
+    index = pageIndex;
+    angle = 0;
+    const pages = detail.pages;
+    const page = pages[index];
+    $('photo-controls').hidden = !page;
+    $('photo-count').textContent = pages.length ? pages.length + (pages.length === 1 ? ' page' : ' pages') : '';
+    $('photo-error').hidden = true;
+    $('photo-state').textContent = page ? 'Loading photo…' : 'No worksheet photos were recorded.';
+    $('photo-state').hidden = false;
+    photo.hidden = true;
+    if (!page) return;
+    $('previous').disabled = index === 0;
+    $('next').disabled = index === pages.length - 1;
+    $('page-select').selectedIndex = index;
+    $('original').href = page.url;
+    photo.alt = 'Original worksheet page ' + page.page_number;
+    photo.src = page.url;
+  }
+  function setPages(pages) {
+    detail.pages = pages;
+    $('page-select').replaceChildren(...pages.map(page => new Option('Page ' + page.page_number)));
+    showPhoto(Math.max(0, Math.min(index, pages.length - 1)));
+  }
+  $('previous').onclick = () => showPhoto(index - 1);
+  $('next').onclick = () => showPhoto(index + 1);
+  $('page-select').onchange = event => showPhoto(event.target.selectedIndex);
+  $('rotate').onclick = () => { angle = (angle + 90) % 360; fitPhoto(); };
+  $('reload-photos').onclick = async () => {
+    $('reload-photos').disabled = true;
+    try { setPages((await request(api)).pages); }
+    catch (error) { message(error.message, 'error'); }
+    finally { $('reload-photos').disabled = false; }
+  };
+
+  function populateQuestions() {
+    const fragment = document.createDocumentFragment();
+    const first = detail.questions.find(item => item.review_required) || detail.questions[0];
+    entries = detail.questions.map(item => {
+      const card = $('question-template').content.firstElementChild.cloneNode(true);
+      const field = name => card.querySelector(name);
+      const id = item.question_id;
+      const summary = detail.question_summaries[id];
+      field('.summary-title').textContent = summary ? `Q${id} · ${summary}` : `Question ${id}`;
+      field('.summary-meta .flag').hidden = !item.review_required;
+      field('.student-answer').textContent = item.student_answer || 'No answer recorded.';
+      field('.expected-answer').textContent = item.expected_answer || 'No expected answer recorded.';
+      field('.ai-note p').textContent = `${format(item.awarded_marks)} / ${format(item.max_marks)} · ${item.reason || 'No explanation recorded.'}`;
+      field('.flag-note').hidden = !item.review_required;
+      field('.flag-note p').textContent = item.review_reason || 'Check the original worksheet.';
+      field('.mark-label').textContent = `Final marks (out of ${format(item.max_marks)})`;
+      const binary = detail.question_types[id] === 'true_false';
+      const mark = document.createElement(binary ? 'select' : 'input');
+      if (binary) mark.append(new Option('0', '0'), new Option('1', '1'));
+      else Object.assign(mark, {type: 'number', min: '0', max: String(item.max_marks), step: 'any', required: true});
+      mark.value = String(detail.final_question_marks?.[id] ?? item.awarded_marks);
+      field('.mark-control').append(mark);
+      mark.setAttribute('aria-label', 'Final marks for question ' + id);
+      const feedback = field('textarea');
+      feedback.setAttribute('aria-label', 'Feedback for question ' + id);
+      feedback.value = detail.final_question_feedback[id] || '';
+      card.open = item === first;
+      fragment.append(card);
+      return {id, card, mark, feedback, score: field('.summary-meta .score'), maximum: item.max_marks, aiMark: item.awarded_marks};
+    });
+    $('questions').replaceChildren(fragment);
+  }
+
+  function markValue(entry) { return entry.mark.value === '' ? NaN : Number(entry.mark.value); }
+  function changed() {
+    return detail && ($('remarks').value !== detail.final_remarks || entries.some(entry =>
+      markValue(entry) !== (detail.final_question_marks?.[entry.id] ?? entry.aiMark) ||
+      entry.feedback.value.trim() !== (detail.final_question_feedback[entry.id] || '')
+    ));
+  }
+  function update() {
+    let total = 0;
+    for (const entry of entries) {
+      const mark = markValue(entry);
+      entry.score.textContent = `${Number.isFinite(mark) ? format(mark) : '—'} / ${format(entry.maximum)}`;
+      total += mark;
+    }
+    $('total').textContent = `${Number.isFinite(total) ? format(total) : '—'} / ${format(detail.max_score)}`;
+    const published = detail.approval_status === 'APPROVED';
+    const dirty = changed() || detail.final_question_marks === null;
+    $('approval').textContent = published ? 'Published' : 'Pending approval';
+    $('approval').classList.toggle('published', published);
+    $('report').hidden = !published;
+    $('legacy').hidden = detail.final_question_marks !== null;
+    $('publication-hint').hidden = !published || !dirty;
+    $('flag-confirm').hidden = !detail.ai_needs_review || (published && !dirty);
+    $('save').disabled = busy || !dirty;
+    $('publish').disabled = busy || (published && !dirty);
+  }
+
+  $('marks').addEventListener('input', update);
+  $('marks').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!detail || busy) return;
+    const publishing = event.submitter === $('publish');
+    const dirty = changed() || detail.final_question_marks === null;
+    if (!dirty && !publishing) return;
+    const invalid = entries.find(entry => !Number.isFinite(markValue(entry)) || !entry.mark.checkValidity());
+    if (invalid) {
+      invalid.card.open = true;
+      invalid.mark.focus();
+      message(`Enter a valid mark for question ${invalid.id}.`, 'error');
+      return;
+    }
+    if (dirty && !$('reason').value.trim()) {
+      message('Enter a reason for the changes.', 'error');
+      $('reason').focus();
+      return;
+    }
+    if (publishing && detail.ai_needs_review && !$('confirmed').checked) {
+      message('Confirm that you reviewed the flagged answers before publishing.', 'error');
+      $('confirmed').focus();
+      return;
+    }
+    const draft = dirty ? {
+      marks: entries.map(entry => ({question_id: entry.id, final_marks: markValue(entry)})),
+      question_feedback: Object.fromEntries(entries.filter(entry => entry.feedback.value.trim()).map(entry => [entry.id, entry.feedback.value.trim()])),
+      final_remarks: $('remarks').value,
+      reason: $('reason').value.trim()
+    } : null;
+    const payload = publishing ? {revision: detail.revision, review_confirmed: $('confirmed').checked, changes: draft}
+                               : {revision: detail.revision, ...draft};
+    const fields = [...$('marks').querySelectorAll('input, select, textarea')];
+    busy = true;
+    fields.forEach(field => field.disabled = true);
+    message(publishing ? 'Publishing report…' : 'Saving changes…');
+    update();
+    try {
+      const result = await request(api + (publishing ? '/publish' : ''), {
+        method: publishing ? 'POST' : 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+      });
+      detail.revision = result.revision;
+      detail.approval_status = result.approval_status;
+      if (draft) {
+        detail.final_question_marks = Object.fromEntries(draft.marks.map(item => [item.question_id, item.final_marks]));
+        detail.final_question_feedback = draft.question_feedback;
+        detail.final_remarks = draft.final_remarks;
+        $('reason').value = '';
+      }
+      $('confirmed').checked = false;
+      message(publishing ? 'Report published. You can open the approved report.' : 'Changes saved. The report is pending approval.', 'success');
+    } catch (error) {
+      message(error.message, 'error');
+    } finally {
+      busy = false;
+      fields.forEach(field => field.disabled = false);
+      update();
+    }
+  });
+
+  window.addEventListener('beforeunload', event => {
+    if (!sessionExpired && changed()) { event.preventDefault(); event.returnValue = ''; }
+  });
+
+  async function load() {
+    try {
+      detail = await request(api);
+      $('title').textContent = detail.worksheet_title;
+      $('metadata').textContent = [detail.student_name, detail.class_name, detail.subject, detail.submission_date].filter(Boolean).join(' · ');
+      $('remarks').value = detail.final_remarks;
+      populateQuestions();
+      $('loading').hidden = true;
+      $('review').hidden = $('approval').hidden = $('jump').hidden = false;
+      setPages(detail.pages);
+      update();
+    } catch (error) {
+      $('loading').textContent = error.message;
+      $('loading').classList.add('error');
+    }
+  }
+  load();
+</script>
+</body>
+</html>

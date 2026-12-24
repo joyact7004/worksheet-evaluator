@@ -335,6 +335,44 @@ class BackendWorkflowTests(unittest.TestCase):
         commit = self.client.put(item_path+"/evaluation", headers=admin, json=payload)
         self.assertEqual(commit.status_code, 200, commit.text)
         eid = commit.json()["evaluation_id"]
+        created_teacher = self.client.post('/admin/teachers', headers=admin, json={
+            'name': 'Web Teacher', 'username': 'teacher.science', 'password': 'web-password-123',
+        })
+        self.assertEqual(created_teacher.status_code, 201, created_teacher.text)
+        web_teacher_id = created_teacher.json()['id']
+        assignment_path = f'/admin/teachers/{web_teacher_id}/assignments'
+        self.assertEqual(self.client.put(assignment_path, headers=teacher,
+            json={'assignments': [{'class_id': 'a', 'subject': 'Science'}]}).status_code, 403)
+        self.assertEqual(self.client.put(assignment_path, headers=admin,
+            json={'assignments': [{'class_id': 'a', 'subject': 'Mathematics'}]}).status_code, 200)
+        web_login = {'username': 'Teacher.Science', 'password': 'web-password-123'}
+        with TestClient(self.app, base_url='https://testserver') as browser:
+            self.assertIn('Teacher sign-in', browser.get('/').text)
+            self.assertEqual(browser.get('/teacher', follow_redirects=False).headers['location'], '/')
+            self.assertEqual(browser.get('/teacher/web/queue').status_code, 401)
+            self.assertEqual(browser.get('/upload?center=c').status_code, 200)
+            self.assertEqual(browser.post('/teacher/web/login', json={
+                'username': 'admin@example.com', 'password': 'test-password-123',
+            }).status_code, 401)
+            signed_in = browser.post('/teacher/web/login', json=web_login)
+            self.assertEqual(signed_in.status_code, 204, signed_in.text)
+            self.assertIn('httponly', signed_in.headers['set-cookie'].lower())
+            self.assertIn('secure', signed_in.headers['set-cookie'].lower())
+            self.assertEqual(browser.get('/', follow_redirects=False).headers['location'], '/teacher')
+            self.assertIn('Review queue', browser.get('/teacher').text)
+            self.assertEqual(browser.get('/teacher/web/queue').json()['evaluations'], [])
+            desktop_login = browser.post('/auth/login', json={'email': web_login['username'],
+                                         'password': web_login['password']}).json()
+            scoped_teacher = {'Authorization': 'Bearer ' + desktop_login['access_token']}
+            self.assertEqual(self.client.get(f'/teacher/evaluations/{eid}', headers=scoped_teacher).status_code, 404)
+            self.assertEqual(self.client.put(assignment_path, headers=admin, json={
+                'username': 'science.teacher', 'assignments': [{'class_id': 'a', 'subject': 'sCiEnCe'}],
+            }).status_code, 200)
+            self.assertEqual(browser.post('/teacher/web/login', json=web_login).status_code, 401)
+            self.assertEqual([row['id'] for row in browser.get('/teacher/web/queue').json()['evaluations']], [eid])
+            self.assertEqual(self.client.get(f'/teacher/evaluations/{eid}', headers=scoped_teacher).status_code, 200)
+            self.assertEqual(browser.post('/teacher/web/logout', json={}).status_code, 204)
+            self.assertEqual(browser.get('/teacher/web/queue').status_code, 401)
         self.assertEqual(self.client.put(item_path+"/evaluation", headers=admin, json=payload).json()["evaluation_id"], eid)
         self.assertEqual(self.client.get(f"/admin/batches/{bid}", headers=admin).json()["batch"]["status"], "COMPLETED")
         report = f"/student/submissions/{sid}/report"
@@ -461,6 +499,64 @@ class BackendWorkflowTests(unittest.TestCase):
         new_detail = self.client.get(f"/teacher/evaluations/{new_eid}", headers=teacher).json()
         self.assertEqual(new_detail["grading_guidance"]["snapshot_id"], pinned.json()["snapshot_id"])
         self.assertEqual(new_detail["grading_guidance"]["rules"], pinned.json()["rules"])
+
+        web_path = f"/teacher/web/review/{new_eid}"
+        page_path = f"/teacher/review/{new_eid}"
+        new_report = f"/student/submissions/{next_sid}/report"
+        changes = {
+            "marks": marks,
+            "final_remarks": "Review the stages again.",
+            "reason": "Verified against the original photo",
+            "question_feedback": {"1": "Compare the <first> stage.", "2": "One detail needs an example."},
+        }
+        with TestClient(self.app, base_url="https://testserver") as browser:
+            self.assertEqual(browser.get(web_path).status_code, 401)
+            self.assertEqual(browser.post("/teacher/web/login", json={
+                "username": "other-teacher@example.com", "password": "test-password-123",
+            }).status_code, 204)
+            self.assertEqual(browser.get(page_path).status_code, 404)
+            self.assertEqual(browser.get(web_path).status_code, 404)
+            self.assertEqual(browser.post(web_path + "/publish", json={
+                "revision": 0, "review_confirmed": True, "changes": changes,
+            }).status_code, 404)
+            self.assertEqual(browser.post("/teacher/web/login", json={
+                "username": "teacher@example.com", "password": "test-password-123",
+            }).status_code, 204)
+            self.assertIn("Original photos", browser.get(page_path).text)
+            detail = browser.get(web_path).json()
+            self.assertEqual(browser.get(detail["pages"][0]["url"]).content, IMAGE)
+            self.assertEqual(browser.get(page_path + "/report").status_code, 404)
+            self.assertEqual(browser.put(web_path, json={"revision": 0, **changes,
+                "question_feedback": {"invalid": "Unknown question"}}).status_code, 422)
+            saved = browser.put(web_path, json={"revision": 0, **changes})
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["revision"], 1)
+            self.assertEqual(browser.get(web_path).json()["final_question_feedback"], changes["question_feedback"])
+            self.assertEqual(self.client.get(new_report, headers=student).status_code, 404)
+            final_changes = {**changes, "final_remarks": "Review one stage at a time."}
+            self.assertEqual(browser.post(web_path + "/publish", json={
+                "revision": 1, "review_confirmed": False, "changes": final_changes,
+            }).status_code, 422)
+            unchanged = browser.get(web_path).json()
+            self.assertEqual(unchanged["revision"], 1)
+            self.assertEqual(unchanged["final_remarks"], changes["final_remarks"])
+            result = browser.post(web_path + "/publish", json={
+                "revision": 1, "review_confirmed": True, "changes": final_changes,
+            })
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["revision"], 3)
+            self.assertEqual(result.json()["approval_status"], "APPROVED")
+            self.assertEqual(browser.put(web_path, json={"revision": 1, **changes}).status_code, 409)
+            html = browser.get(page_path + "/report")
+            self.assertEqual(html.status_code, 200)
+            self.assertIn("Compare the &lt;first&gt; stage.", html.text)
+            self.assertNotIn(changes["reason"], html.text)
+            student_result = self.client.get(new_report, headers=student).json()
+            self.assertEqual(student_result["final_remarks"], final_changes["final_remarks"])
+            self.assertEqual(student_result["questions"][0]["feedback"], changes["question_feedback"]["1"])
+            self.assertEqual(student_result["questions"][0]["feedback_source"], "teacher")
+            self.assertEqual(browser.post("/teacher/web/logout", json={}).status_code, 204)
+            self.assertEqual(browser.get(page_path + "/report").status_code, 401)
 
 
 if __name__ == "__main__":

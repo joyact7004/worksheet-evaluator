@@ -2,9 +2,10 @@
 from math import isclose
 
 
-def report_questions(ai, marks, summaries=None):
+def report_questions(ai, marks, summaries=None, teacher_notes=None):
     questions = []
     summaries = summaries or {}
+    teacher_notes = teacher_notes or {}
     for item in ai.get("items", []):
         question_id = item["question_id"]
         maximum = item["max_marks"]
@@ -21,6 +22,7 @@ def report_questions(ai, marks, summaries=None):
             else:
                 feedback = ("Your teacher adjusted the marks for this question. "
                             "Compare your answer with the expected answer.")
+        teacher_note = teacher_notes.get(question_id, "")
         questions.append({
             "question_id": question_id,
             "question_summary": summaries.get(question_id, ""),
@@ -29,6 +31,7 @@ def report_questions(ai, marks, summaries=None):
             "final_marks": final,
             "max_marks": maximum,
             "status": status,
-            "feedback": feedback,
+            "feedback": teacher_note or feedback,
+            **({"feedback_source": "teacher"} if teacher_note else {}),
         })
     return questions

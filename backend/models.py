@@ -14,6 +14,49 @@ class Login(StrictModel):
     password: str = Field(min_length=1, max_length=1024)
 
 
+class TeacherWebLogin(StrictModel):
+    username: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+def clean_username(value: str) -> str:
+    value = value.strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,63}", value):
+        raise ValueError("Use 3–64 letters, digits, dots, underscores or hyphens for the username")
+    return value
+
+
+class TeacherClassSubject(StrictModel):
+    class_id: str = Field(min_length=1, max_length=100)
+    subject: str | None = Field(max_length=200)
+
+    @model_validator(mode="after")
+    def clean(self):
+        if self.subject is not None:
+            self.subject = self.subject.strip()
+            if not self.subject:
+                raise ValueError("Enter a subject")
+        return self
+
+
+class TeacherProfileUpdate(StrictModel):
+    username: str | None = Field(default=None, max_length=64)
+    assignments: list[TeacherClassSubject] = Field(max_length=500)
+
+    @model_validator(mode="after")
+    def clean(self):
+        if self.username is not None:
+            self.username = clean_username(self.username)
+        subjects_by_class = {}
+        for assignment in self.assignments:
+            subjects = subjects_by_class.setdefault(assignment.class_id, set())
+            subject = assignment.subject.lower() if assignment.subject else None
+            if subject in subjects or (subjects and (subject is None or None in subjects)):
+                raise ValueError("Choose distinct subjects or one all-subjects assignment per class")
+            subjects.add(subject)
+        return self
+
+
 class ClassroomCreate(StrictModel):
     class_name: str = Field(min_length=1, max_length=100)
     section: str = Field(min_length=1, max_length=50)
@@ -29,16 +72,22 @@ class ClassroomCreate(StrictModel):
 
 class TeacherCreate(StrictModel):
     name: str = Field(min_length=1, max_length=150)
-    email: str = Field(min_length=3, max_length=254)
+    email: str | None = Field(default=None, min_length=3, max_length=254)
+    username: str | None = Field(default=None, max_length=64)
     password: str = Field(min_length=12, max_length=1024)
     class_ids: list[str] = Field(default_factory=list, max_length=500)
 
     @model_validator(mode="after")
     def clean(self):
         self.name = " ".join(self.name.split())
-        self.email = self.email.strip().lower()
-        if not self.name or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", self.email):
-            raise ValueError("Enter a name and valid email address")
+        if self.username is not None:
+            self.username = clean_username(self.username)
+        if self.email is not None:
+            self.email = self.email.strip().lower()
+            if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", self.email) or self.email.endswith("@teacher.invalid"):
+                raise ValueError("Enter a valid email address")
+        if not self.name or not (self.email or self.username):
+            raise ValueError("Enter a name and username or email address")
         if len(set(self.class_ids)) != len(self.class_ids):
             raise ValueError("Duplicate class assignments")
         return self
@@ -264,11 +313,21 @@ class QuestionMark(StrictModel):
     final_marks: float = Field(ge=0)
 
 
-class QuestionReviewRequest(StrictModel):
-    revision: int = Field(ge=0)
+class QuestionReviewChanges(StrictModel):
     marks: list[QuestionMark] = Field(min_length=1)
     final_remarks: str = Field(max_length=20000)
     reason: str = Field(min_length=1, max_length=2000)
+    question_feedback: dict[str, str] | None = None
+
+    @model_validator(mode="after")
+    def limit_question_feedback(self):
+        if self.question_feedback is not None and any(len(note) > 4000 for note in self.question_feedback.values()):
+            raise ValueError("Question feedback must be at most 4000 characters per question")
+        return self
+
+
+class QuestionReviewRequest(QuestionReviewChanges):
+    revision: int = Field(ge=0)
 
 
 class ImprovementFeedbackRequest(StrictModel):
@@ -287,3 +346,7 @@ class ImprovementFeedbackRequest(StrictModel):
 class ApproveRequest(StrictModel):
     revision: int = Field(ge=0)
     review_confirmed: bool
+
+
+class WebPublishRequest(ApproveRequest):
+    changes: QuestionReviewChanges | None = None

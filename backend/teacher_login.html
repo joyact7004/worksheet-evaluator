@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teacher sign-in · ALC Learn</title>
+<style>
+  :root{font:16px/1.5 "Segoe UI",system-ui,sans-serif;color:#211d35;background:#f5f5fa;--accent:#5d46c6}
+  *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px}
+  main{width:min(100%,860px);display:grid;grid-template-columns:1fr 1.12fr;overflow:hidden;border:1px solid #e4e1ee;border-radius:24px;background:white;box-shadow:0 18px 50px #29213f15}
+  header{display:flex;flex-direction:column;justify-content:space-between;background:linear-gradient(145deg,#29213f,#5140a0);padding:38px;color:white;gap:55px}
+  .brand{display:flex;align-items:center;gap:12px;font-size:1.2rem;font-weight:750}.mark{display:grid;place-items:center;width:39px;height:39px;border-radius:12px;background:#ffffff25}.tagline{font-size:1.85rem;line-height:1.14;font-weight:700;letter-spacing:-.04em;max-width:11ch;margin:0}
+  section{padding:42px}h1{font-size:2rem;line-height:1.15;letter-spacing:-.045em;margin:0 0 9px}.hint{color:#666379;margin:0 0 25px}
+  label{display:block;font-weight:650;margin-top:16px}input,button{font:inherit;width:100%;min-height:48px;border-radius:10px}input{border:1px solid #d9d4e8;padding:10px 12px;margin-top:5px;color:inherit}button{border:0;background:var(--accent);color:white;font-weight:700;margin-top:22px;cursor:pointer}button:hover{background:#4c36ae}button:disabled{opacity:.65;cursor:wait}input:focus-visible,button:focus-visible{outline:3px solid #a99aec;outline-offset:2px}
+  #error{color:#922d3a;background:#fff0f0;border-radius:8px;padding:9px 12px;margin:12px 0 0;font-size:.9rem}#error:empty{display:none}
+  @media(max-width:660px){body{padding:16px;place-items:start center}main{grid-template-columns:1fr;margin-top:5vh}header{padding:20px 24px}.tagline{display:none}section{padding:26px 24px}}
+</style>
+</head>
+<body>
+<main>
+  <header><div class="brand"><span class="mark" aria-hidden="true">A</span> ALC Learn</div><p class="tagline">Worksheet review</p></header>
+  <section aria-labelledby="title">
+    <h1 id="title">Teacher sign-in</h1>
+    <p class="hint">Use the username and password provided by your admin.</p>
+    <form id="signin" method="post" action="/teacher/web/login">
+      <label for="username">Username or email</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="254" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+      <button id="submit" type="submit">Sign in</button>
+      <p id="error" role="alert"></p>
+    </form>
+  </section>
+</main>
+<script>
+  const form = document.querySelector('#signin');
+  const submit = document.querySelector('#submit');
+  const error = document.querySelector('#error');
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    submit.textContent = 'Signing in…';
+    error.textContent = '';
+    try {
+      const response = await fetch('/teacher/web/login', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({username: form.elements.username.value.trim(), password: form.elements.password.value})
+      });
+      if (response.ok) {
+        location.replace('/teacher');
+        return;
+      }
+      if (response.status === 401) error.textContent = 'Check your username and password, then try again.';
+      else if (response.status === 422) error.textContent = 'Enter a valid username or email and your password.';
+      else error.textContent = 'Sign-in is unavailable. Please try again shortly.';
+    } catch {
+      error.textContent = 'Could not reach the server. Check your connection and try again.';
+    }
+    submit.disabled = false;
+    submit.textContent = 'Sign in';
+  });
+</script>
+</body>
+</html>
