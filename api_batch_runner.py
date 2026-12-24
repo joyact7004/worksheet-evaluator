@@ -15,17 +15,17 @@ import tempfile
 import httpx
 
 import batch_runner as runner
+from app_paths import KEY_CACHE, KEY_FOLDER
 from batch_telemetry import BatchTelemetry, TRACE_FILE, track
-from grade_worksheet import KEY_SCHEMA, KEY_SKILL, ROOT, prepare_key, prepare_normalized_key, resolve_local_tool
+from grade_worksheet import key_parser_version, prepare_key, prepare_normalized_key, resolve_local_tool
 from read_worksheet_heading import read_heading
 from evaluation_log import record_evaluation_event
 
 
 class ApiError(RuntimeError):
-    pass
-
-
-KEY_FOLDER = ROOT / "answer_keys"
+    def __init__(self, message, *, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def discover_keys(registry, root=KEY_FOLDER):
@@ -88,7 +88,8 @@ class BackendClient:
                 detail = ". ".join(
                     str(item.get("msg", "Invalid input")) for item in detail if isinstance(item, dict)
                 )
-            raise ApiError(f"{method} {path}: HTTP {response.status_code} {detail}")
+            raise ApiError(f"{method} {path}: HTTP {response.status_code} {detail}",
+                           status_code=response.status_code)
         return response.json() if response.content else None
 
     def close(self):
@@ -129,7 +130,7 @@ def download_page(url, destination):
         staging.unlink(missing_ok=True)
 
 
-def identify_pending(client, batch, registry, job_dir, timeout, *, model=None, trace=None):
+def identify_pending(client, batch, registry, job_dir, timeout, *, model=None, trace=None, lookup_key=None):
     candidates = {}
     for wid, pdf in registry["worksheets"].items():
         if not Path(pdf).is_file():
@@ -137,8 +138,10 @@ def identify_pending(client, batch, registry, job_dir, timeout, *, model=None, t
         try:
             with tempfile.TemporaryDirectory(prefix="key-identify-") as tmp, \
                     track(trace, "key", worksheet_id=wid, detail=f"Candidate · {Path(pdf).name}") as step:
-                _, pages = prepare_key(Path(pdf), ROOT / "tmp" / "key-cache")
-                key = prepare_normalized_key(pages, Path(tmp), timeout, model=model, step=step)
+                digest, pages = prepare_key(Path(pdf), KEY_CACHE)
+                registered = lookup_key(wid, digest) if lookup_key else None
+                key = prepare_normalized_key(pages, Path(tmp), timeout, model=model, step=step,
+                                             registered_key=registered)
             candidates[wid] = key["worksheet_title"]
         except (OSError, RuntimeError, ValueError) as exc:
             record_evaluation_event("answer_key_preparation_failed", batch_id=batch["batch"]["id"],
@@ -260,12 +263,28 @@ class RemoteBatch:
         self.trace = trace
         self.key_ids = {}
         self.guidance_files = {}
+        self.registered_keys = {}
 
     def endpoint(self, sid):
         return f"/admin/batches/{self.batch_id}/items/{sid}"
 
+    def lookup_key(self, worksheet_id, pdf_hash):
+        group = (worksheet_id, pdf_hash)
+        if group not in self.registered_keys:
+            try:
+                response = self.client.request("GET", "/admin/parsed-keys", transient_retries=2, params={
+                    "worksheet_id": worksheet_id, "pdf_sha256": pdf_hash, "parser_version": key_parser_version(),
+                })
+            except ApiError as error:
+                if error.status_code != 404:
+                    raise
+                self.registered_keys[group] = None
+            else:
+                self.registered_keys[group] = response["key"]
+        return self.registered_keys[group]
+
     def register_keys(self, db):
-        version = hashlib.sha256(KEY_SKILL.read_bytes() + KEY_SCHEMA.read_bytes()).hexdigest()[:16]
+        version = key_parser_version()
         for row in db.execute("SELECT * FROM submissions WHERE key_path IS NOT NULL AND state IN ('QUEUED','EVALUATED')"):
             group = (row["worksheet_id"], row["key_hash"])
             if group in self.key_ids:
@@ -412,7 +431,8 @@ def _run_api_batch(client, batch_id, registry, job_dir, workers, timeout, model,
     batch = client.request("GET", f"/admin/batches/{batch_id}")
     if any(needs_heading(item) for item in batch["items"]):
         resolve_local_tool("codex")
-        batch = identify_pending(client, batch, registry, job_dir, timeout, model=model, trace=trace)
+        batch = identify_pending(client, batch, registry, job_dir, timeout, model=model, trace=trace,
+                                 lookup_key=remote.lookup_key)
     manifest = make_manifest(batch, registry, job_dir, trace=trace)
     if not manifest["submissions"]:
         return batch
@@ -429,7 +449,8 @@ def _run_api_batch(client, batch_id, registry, job_dir, workers, timeout, model,
                     db.execute("""UPDATE submissions SET state='FAILED',failure_code=?,updated_at=?
                                   WHERE submission_id=? AND state NOT IN ('EVALUATED','FAILED')""",
                                (item["failure_code"], runner.stamp(), item["submission_id"]))
-        runner.preflight(db, manifest["submissions"], job_dir, timeout, model=model, trace=trace)
+        runner.preflight(db, manifest["submissions"], job_dir, timeout, model=model, trace=trace,
+                         lookup_key=remote.lookup_key)
         remote.register_keys(db)
         remote.prepare_guidance(db, batch, job_dir)
         if db.execute("SELECT 1 FROM submissions WHERE state='QUEUED' LIMIT 1").fetchone():

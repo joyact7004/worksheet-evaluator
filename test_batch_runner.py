@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import batch_runner as batch
 import api_batch_runner as api_batch
 from batch_telemetry import BatchTelemetry, TRACE_FILE, track
-from grade_worksheet import run_codex
+from grade_worksheet import prepare_normalized_key, run_codex
 
 
 KEY = {
@@ -110,6 +110,21 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertEqual(self.row("student-1")["state"], "EVALUATED")
         self.assertEqual(self.row("student-1")["attempts"], 1)
         self.assertEqual(self.row("student-1")["result_path"], str(path))
+
+    def test_fresh_pc_can_pin_the_backend_rubric_without_a_model_call(self):
+        client = Mock()
+        client.request.return_value = {"key": copy.deepcopy(KEY)}
+        remote = api_batch.RemoteBatch(client, "test", None, None)
+        digest = batch.file_hash(self.key)
+        registered = remote.lookup_key("worksheet-1", digest)
+        self.assertEqual(remote.lookup_key("worksheet-1", digest), registered)
+        client.request.assert_called_once()
+        self.assertEqual(client.request.call_args.kwargs["params"]["pdf_sha256"], digest)
+        with patch("grade_worksheet.run_codex") as call:
+            key = prepare_normalized_key([self.page], self.root, 5, registered_key=registered)
+        call.assert_not_called()
+        self.assertEqual(key, KEY)
+        self.assertEqual(json.loads((self.root / "normalized-key.json").read_text(encoding="utf-8")), KEY)
 
     def test_missing_key_skips_without_attempt(self):
         self.key.unlink()

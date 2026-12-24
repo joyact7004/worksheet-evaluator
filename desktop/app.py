@@ -18,6 +18,7 @@ from io import BytesIO
 import socket
 
 from api_batch_runner import BackendClient, run_api_batch, write_json, discover_keys, KEY_FOLDER
+from app_paths import DATA_ROOT, PACKAGED
 from batch_telemetry import BatchTelemetry, STEP_LABELS, TRACE_FILE
 from .widgets import (
     ImageViewer, button, card, configure_style, highlight_submission_dates, icon, label, metric, rows,
@@ -30,14 +31,13 @@ from .report import render_report
 from evaluation_log import LOG_PATH as EVALUATION_LOG_PATH, record_evaluation_event
 
 
-ROOT = Path(__file__).resolve().parent.parent
-REGISTRY_FILE = ROOT / "backend-data" / "desktop-key-registry.json"
-DEMO_ACCOUNTS = ROOT / "backend-data" / "test-accounts.json"
-BATCH_OUTPUT = ROOT / "output" / "desktop-batches"
+REGISTRY_FILE = DATA_ROOT / "backend-data" / "desktop-key-registry.json"
+DEMO_ACCOUNTS = DATA_ROOT / "backend-data" / "test-accounts.json"
+BATCH_OUTPUT = DATA_ROOT / "output" / "desktop-batches"
 
 
 def read_registry():
-    source = REGISTRY_FILE if REGISTRY_FILE.exists() else ROOT / "output/live-backend-demo/key-registry.json"
+    source = REGISTRY_FILE if REGISTRY_FILE.exists() else DATA_ROOT / "output/live-backend-demo/key-registry.json"
     if source.exists():
         data = json.loads(source.read_text(encoding="utf-8"))
         if isinstance(data.get("worksheets"), dict):
@@ -106,7 +106,7 @@ class LoginPage(QWidget):
         layout.addWidget(label("Welcome back", "title"))
         layout.addWidget(label("Sign in to your ALC workspace.", "muted", True))
         layout.addWidget(label("Backend URL"))
-        self.url = QLineEdit("http://127.0.0.1:8000")
+        self.url = QLineEdit("https://worksheet-evaluator-1.onrender.com" if PACKAGED else "http://127.0.0.1:8000")
         layout.addWidget(self.url)
         layout.addWidget(label("Email"))
         self.email = QLineEdit()
@@ -188,6 +188,9 @@ class KeyLibrary(QWidget):
         folder_hint = label("Organize local PDFs by class, subject, chapter and worksheet.", "muted", True)
         folder_hint.setToolTip(str(KEY_FOLDER))
         layout.addWidget(folder_hint)
+        open_folder = button("Open answer-key folder", tone="info")
+        open_folder.clicked.connect(self.open_folder)
+        layout.addWidget(open_folder, alignment=Qt.AlignmentFlag.AlignLeft)
         pane, form = card("Add or replace a key")
         entry = QHBoxLayout()
         self.worksheet = QLineEdit()
@@ -215,6 +218,10 @@ class KeyLibrary(QWidget):
         l2.addWidget(remove, alignment=Qt.AlignmentFlag.AlignRight)
         layout.addWidget(pane2, 1)
         self.refresh()
+
+    def open_folder(self):
+        KEY_FOLDER.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(KEY_FOLDER)))
 
     def browse(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select answer-key PDF", "", "PDF documents (*.pdf)")
@@ -1250,7 +1257,7 @@ class ReviewPage(QWidget):
         self.report.setEnabled(not busy and bool(self.detail) and self.detail["approval_status"] == "APPROVED")
 
     def write_report(self):
-        directory = ROOT / "backend-data" / "reports"
+        directory = DATA_ROOT / "backend-data" / "reports"
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"evaluation-{self.eid}-revision-{self.detail['revision']}.html"
         path.write_text(render_report(self.detail, self.metadata), encoding="utf-8")
@@ -1528,7 +1535,7 @@ class MainWindow(QMainWindow):
 
 def main():
     if sys.stdout is None or sys.stderr is None:
-        log_path = ROOT / "backend-data" / "desktop.log"
+        log_path = DATA_ROOT / "backend-data" / "desktop.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log = log_path.open("a", encoding="utf-8", buffering=1)
         sys.stdout = sys.stdout or log

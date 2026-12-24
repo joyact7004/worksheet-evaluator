@@ -15,10 +15,11 @@ import time
 
 from PIL import Image, ImageOps
 
+from app_paths import KEY_CACHE, PACKAGED, RESOURCE_ROOT, packaged_worker, run_external
 from batch_telemetry import BatchTelemetry, track
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = RESOURCE_ROOT
 SKILL = ROOT / "skills" / "worksheet-grader" / "SKILL.md"
 SCHEMA = SKILL.parent / "references" / "evaluation.schema.json"
 KEY_SKILL = ROOT / "skills" / "key-parser" / "SKILL.md"
@@ -37,7 +38,7 @@ def resolve_local_tool(name):
         package, relative_path = packages[name]
         powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         try:
-            result = subprocess.run(
+            result = run_external(
                 [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
                  f"Get-AppxPackage -Name '{package}' | Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation"],
                 capture_output=True, text=True, timeout=15, check=True,
@@ -73,7 +74,7 @@ def run_codex(prompt, images, working_dir, output, timeout, schema=None, *, mode
     with events_path.open("w", encoding="utf-8") as events:
         if step is not None:
             step.events = events_path
-        result = subprocess.run(
+        result = run_external(
             command, input=prompt, text=True, encoding="utf-8",
             stdout=events, stderr=subprocess.PIPE, cwd=working_dir,
             timeout=timeout, check=False,
@@ -92,10 +93,19 @@ def prepare_key(pdf, cache_root):
         with tempfile.TemporaryDirectory(dir=cache_root) as work:
             render_dir = Path(work) / "pages"
             render_dir.mkdir()
-            subprocess.run(
-                [resolve_local_tool("pdftoppm"), "-r", "150", "-png", str(pdf), str(render_dir / "key")],
-                capture_output=True, check=True,
-            )
+            if PACKAGED:
+                result = subprocess.run(
+                    [str(packaged_worker()), "--render-pdf", str(pdf), str(render_dir)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if result.returncode:
+                    raise RuntimeError(f"Bundled PDF renderer failed: {result.stderr.strip() or result.returncode}")
+            else:
+                subprocess.run(
+                    [resolve_local_tool("pdftoppm"), "-r", "150", "-png", str(pdf), str(render_dir / "key")],
+                    capture_output=True, check=True,
+                )
             if not list(render_dir.glob("key-*.png")):
                 raise RuntimeError("PDF rendering produced no answer-key pages.")
             render_dir.rename(cached)
@@ -137,11 +147,20 @@ def validate_key(key, page_count):
         raise ValueError("Key marking basis disagrees with item marks sources.")
 
 
-def prepare_normalized_key(pages, output, timeout, *, model=None, step=None):
-    fingerprint = hashlib.sha256(KEY_SKILL.read_bytes() + KEY_SCHEMA.read_bytes()).hexdigest()[:16]
-    cache_file = pages[0].parent / f"normalized-key-{fingerprint}.json"
+def key_parser_version():
+    return hashlib.sha256(KEY_SKILL.read_bytes() + KEY_SCHEMA.read_bytes()).hexdigest()[:16]
+
+
+def prepare_normalized_key(pages, output, timeout, *, model=None, step=None, registered_key=None):
+    cache_file = pages[0].parent / f"normalized-key-{key_parser_version()}.json"
     artifact = output / "normalized-key.json"
-    if cache_file.exists():
+    if registered_key is not None:
+        key = registered_key
+        validate_key(key, len(pages))
+        if step is not None:
+            step.state = "reused"
+        print("Registered answer key reused.", flush=True)
+    elif cache_file.exists():
         key = json.loads(cache_file.read_text(encoding="utf-8"))
         validate_key(key, len(pages))
         if step is not None:
@@ -267,7 +286,7 @@ def main():
                 pages, blind, output / "blind-transcript.txt", args.timeout, model=args.model, step=step,
             )
 
-    digest, key_pages = prepare_key(args.key.resolve(), ROOT / "tmp" / "key-cache")
+    digest, key_pages = prepare_key(args.key.resolve(), KEY_CACHE)
     normalized_key = None
     guidance = None
     guidance_prompt = ""

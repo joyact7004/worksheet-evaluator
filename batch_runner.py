@@ -13,7 +13,8 @@ import subprocess
 import sys
 import time
 
-from grade_worksheet import ROOT, prepare_key, prepare_normalized_key, validate_key, validate_scores
+from app_paths import KEY_CACHE, PACKAGED, RESOURCE_ROOT, packaged_worker
+from grade_worksheet import prepare_key, prepare_normalized_key, validate_key, validate_scores
 from batch_telemetry import track
 
 
@@ -164,7 +165,7 @@ def read_completed(attempt_dir, key_hash, pinned_key):
     return result_path, evaluation
 
 
-def preflight(db, items, job_dir, timeout, *, model=None, trace=None):
+def preflight(db, items, job_dir, timeout, *, model=None, trace=None, lookup_key=None):
     prepared = {}
     for item in items:
         sid = item["submission_id"]
@@ -194,7 +195,7 @@ def preflight(db, items, job_dir, timeout, *, model=None, trace=None):
             pinned_key = group_dir / "normalized-key.json"
             try:
                 with track(trace, "key", worksheet_id=group[0], detail=f"Check PDF · {key_pdf.name}"):
-                    digest, key_pages = prepare_key(key_pdf, ROOT / "tmp" / "key-cache")
+                    digest, key_pages = prepare_key(key_pdf, KEY_CACHE)
                     if digest != key_hash:
                         raise ValueError("PDF changed during preflight.")
                 if pinned_key.exists():
@@ -207,7 +208,9 @@ def preflight(db, items, job_dir, timeout, *, model=None, trace=None):
                         try:
                             with track(trace, "key", worksheet_id=group[0],
                                        detail=f"Attempt {attempt} · {key_pdf.name}") as step:
-                                prepare_normalized_key(key_pages, group_dir, timeout, model=model, step=step)
+                                registered = lookup_key(*group) if lookup_key else None
+                                prepare_normalized_key(key_pages, group_dir, timeout, model=model, step=step,
+                                                       registered_key=registered)
                             break
                         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                             if attempt == MAX_ATTEMPTS:
@@ -250,16 +253,19 @@ def run_attempt(item, row, attempt_dir, timeout, guidance_file=None, *, model=No
     ).hexdigest()
     if input_hash != row["input_hash"]:
         raise ValueError("Student pages changed after preflight.")
-    python = Path(sys.executable)
-    if python.name.lower() == "pythonw.exe":
-        python = python.with_name("python.exe")
-    command = [
-        str(python), "-u", str(ROOT / "grade_worksheet.py"),
+    if PACKAGED:
+        command = [str(packaged_worker())]
+    else:
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe":
+            python = python.with_name("python.exe")
+        command = [str(python), "-u", str(RESOURCE_ROOT / "grade_worksheet.py")]
+    command.extend([
         "--key", item["key_pdf"], "--key-mode", "normalized",
         "--normalized-key-file", row["key_path"], "--pages", *item["pages"],
         "--rotate", *map(str, item["rotate"]),
         "--output", str(attempt_dir), "--timeout", str(timeout),
-    ]
+    ])
     if guidance_file is not None:
         command.extend(["--guidance-file", str(guidance_file)])
     if model:
@@ -268,7 +274,7 @@ def run_attempt(item, row, attempt_dir, timeout, guidance_file=None, *, model=No
         command.extend(["--progress-db", str(trace.path), "--submission-id", item["submission_id"]])
     with (attempt_dir / "runner.log").open("w", encoding="utf-8") as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
-                                timeout=2 * timeout + 60, check=False, cwd=ROOT,
+                                timeout=2 * timeout + 60, check=False, cwd=RESOURCE_ROOT,
                                 creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
                                 if sys.platform == "win32" else 0,
                                 start_new_session=sys.platform != "win32")

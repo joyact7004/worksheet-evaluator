@@ -5,11 +5,12 @@ from functools import lru_cache
 import json
 import logging
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
 import re
 
+from app_paths import DATA_ROOT
 
-LOG_PATH = Path(__file__).resolve().parent / "backend-data" / "evaluation.log"
+
+LOG_PATH = DATA_ROOT / "backend-data" / "evaluation.log"
 
 
 def safe_detail(value):
