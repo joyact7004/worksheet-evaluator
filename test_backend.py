@@ -251,13 +251,15 @@ class BackendWorkflowTests(unittest.TestCase):
 
     def test_admin_can_edit_and_delete_teacher_accounts(self):
         admin, other_teacher = self.login('admin'), self.login('other-teacher')
-        create = {'name': 'Trial Teacher', 'username': 'trial.teacher', 'password': 'initial-password-123', 'class_ids': ['a']}
+        create = {'name': 'Trial Teacher', 'username': 'trial.teacher', 'password': '1234', 'class_ids': ['a']}
+        self.assertEqual(self.client.post('/admin/teachers', headers=admin, json={**create, 'password': ''}).status_code, 422)
         response = self.client.post('/admin/teachers', headers=admin, json=create)
         self.assertEqual(response.status_code, 201, response.text)
         teacher_id = response.json()['id']
         path = f'/admin/teachers/{teacher_id}'
         self.assertEqual(self.client.post('/admin/teachers', headers=admin, json=create).status_code, 409)
-        payload = {'name': 'Updated Teacher', 'username': 'updated.teacher', 'password': 'updated-password-123'}
+        payload = {'name': 'Updated Teacher', 'username': 'updated.teacher', 'password': '7'}
+        self.assertEqual(self.client.put(path, headers=admin, json={**payload, 'password': ''}).status_code, 422)
         self.assertEqual(self.client.put(path, headers=other_teacher, json=payload).status_code, 403)
         self.assertEqual(self.client.delete(path, headers=other_teacher).status_code, 403)
         self.assertEqual(self.client.delete('/admin/teachers/admin', headers=admin).status_code, 404)

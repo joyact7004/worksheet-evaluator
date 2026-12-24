@@ -35,7 +35,7 @@ class SubmissionIdentityDialog(QDialog):
         self.detected.setTextFormat(Qt.TextFormat.PlainText)
         form.addWidget(self.detected)
         form.addStretch()
-        self.save = button("Save student details", True)
+        self.save = button("Save student details", tone="success")
         self.save.clicked.connect(self.save_identity)
         form.addWidget(self.save)
         self.cancel = button("Cancel")

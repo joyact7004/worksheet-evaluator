@@ -74,7 +74,7 @@ class TeacherCreate(StrictModel):
     name: str = Field(min_length=1, max_length=150)
     email: str | None = Field(default=None, min_length=3, max_length=254)
     username: str | None = Field(default=None, max_length=64)
-    password: str = Field(min_length=12, max_length=1024)
+    password: str = Field(min_length=1, max_length=1024)
     class_ids: list[str] = Field(default_factory=list, max_length=500)
 
     @model_validator(mode="after")
@@ -96,7 +96,7 @@ class TeacherCreate(StrictModel):
 class TeacherAccountUpdate(StrictModel):
     name: str = Field(min_length=1, max_length=150)
     username: str | None = Field(default=None, max_length=64)
-    password: str | None = Field(default=None, min_length=12, max_length=1024)
+    password: str | None = Field(default=None, min_length=1, max_length=1024)
 
     @model_validator(mode="after")
     def clean(self):

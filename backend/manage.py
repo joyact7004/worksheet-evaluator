@@ -55,9 +55,9 @@ def main():
         print("Database schema initialized.")
         return
     if args.command == "create-user":
-        password = getpass("Password (minimum 12 characters): ")
-        if len(password) < 12:
-            parser.error("Password must contain at least 12 characters.")
+        password = getpass("Password: ")
+        if not 1 <= len(password) <= 1024:
+            parser.error("Enter a non-empty password with at most 1024 characters.")
         if password != getpass("Repeat password: "):
             parser.error("Passwords do not match.")
     with database.connect(write=True) as conn:

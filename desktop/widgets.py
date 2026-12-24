@@ -1,8 +1,8 @@
-from PyQt6.QtCore import Qt, QSize, QRectF, QPointF
+from PyQt6.QtCore import Qt, QDate, QSize, QRectF, QPointF
 from pathlib import Path
-from PyQt6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QPainter, QPen, QPixmap, QTransform
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QPainter, QPen, QPixmap, QTextCharFormat, QTransform
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton,
+    QAbstractItemView, QCalendarWidget, QDateEdit, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton,
     QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -51,6 +51,18 @@ QPushButton#primary { background: #5D46C6; color: #FFFFFF; border: 1px solid #5D
 QPushButton#primary:hover { background: #4C36AE; border-color: #4C36AE; }
 QPushButton#primary:pressed { background: #412B99; }
 QPushButton#primary:disabled { background: #D9D3EC; color: #777087; border: 1px solid #D9D3EC; }
+QPushButton[tone="success"] { background: #21684E; color: #FFFFFF; border: 1px solid #21684E; }
+QPushButton[tone="success"]:hover, QPushButton[tone="success"]:pressed { background: #174D39; }
+QPushButton[tone="info"] { background: #EAF1FF; color: #24467C; border: 1px solid #C9D9F5; }
+QPushButton[tone="info"]:hover, QPushButton[tone="info"]:pressed { background: #DDE9FC; }
+QPushButton[tone="warning"] { background: #FFF1D7; color: #7E4C00; border: 1px solid #ECD5A8; }
+QPushButton[tone="warning"]:hover, QPushButton[tone="warning"]:pressed { background: #F8E4BD; }
+QPushButton[tone="danger"] { background: #FDECEF; color: #A22239; border: 1px solid #F0C8D0; }
+QPushButton[tone="danger"]:hover, QPushButton[tone="danger"]:pressed { background: #F8DCE2; }
+QPushButton[tone="success"]:focus, QPushButton[tone="info"]:focus,
+QPushButton[tone="warning"]:focus, QPushButton[tone="danger"]:focus { border: 2px solid #725DCF; }
+QPushButton[tone="success"]:disabled, QPushButton[tone="info"]:disabled,
+QPushButton[tone="warning"]:disabled, QPushButton[tone="danger"]:disabled { color: #777387; background: #EFEDF4; border: 1px solid #E5E2EC; }
 QPushButton#nav { background: transparent; color: #E5E0F2; border: 1px solid transparent; border-radius: 9px; text-align: left; padding: 12px 11px; }
 QPushButton#nav:hover { background: #373047; }
 QPushButton#nav:checked { background: #4F3D88; border: 1px solid #6B59AC; color: white; font-weight: 700; }
@@ -61,6 +73,16 @@ QLineEdit, QTextEdit, QComboBox, QDateEdit, QSpinBox, QDoubleSpinBox, QListWidge
 QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QTextEdit:focus, QListWidget:focus, QDoubleSpinBox:focus { border: 2px solid #725DCF; }
 QComboBox::drop-down, QDateEdit::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 24px; border: none; border-top-right-radius: 8px; border-bottom-right-radius: 8px; }
 QComboBox::down-arrow, QDateEdit::down-arrow, QDoubleSpinBox::down-arrow { image: url("@ASSETS@/chevron-down.png"); width: 10px; height: 7px; }
+QDateEdit#submissionDate { padding: 8px 36px 8px 11px; font-weight: 650; }
+QDateEdit#submissionDate::drop-down { width: 33px; background: #EBE5FA; border-left: 1px solid #DFD6F3; }
+QDateEdit#submissionDate::drop-down:hover { background: #DDD2F5; }
+QCalendarWidget#submissionCalendar { background: #FFFFFF; }
+QCalendarWidget#submissionCalendar QWidget#qt_calendar_navigationbar { background: #EEE8FA; }
+QCalendarWidget#submissionCalendar QToolButton { color: #4734A0; background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px 8px; margin: 4px 2px; font-weight: 700; }
+QCalendarWidget#submissionCalendar QToolButton:hover { background: #E0D5F7; }
+QCalendarWidget#submissionCalendar QToolButton:focus { border-color: #725DCF; }
+QCalendarWidget#submissionCalendar QSpinBox { padding: 4px 8px; margin: 3px; }
+QCalendarWidget#submissionCalendar QAbstractItemView { background: #FFFFFF; color: #25263D; border: none; selection-background-color: #5D46C6; selection-color: #FFFFFF; }
 QDoubleSpinBox::up-arrow { image: url("@ASSETS@/chevron-up.png"); width: 10px; height: 7px; }
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { width: 19px; background: #F3F0FA; border: none; }
 QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover { background: #E3DDF7; }
@@ -193,15 +215,62 @@ def worksheet_art():
     return visual
 
 
-def button(text, primary=False, glyph=None):
+def button(text, primary=False, glyph=None, *, tone=None):
     result = QPushButton(text)
     result.setCursor(Qt.CursorShape.PointingHandCursor)
-    if primary:
+    if tone:
+        result.setProperty("tone", tone)
+    elif primary:
         result.setObjectName("primary")
     if glyph:
-        result.setIcon(icon(glyph, "#FFFFFF" if primary else "#6652C0"))
+        color = {"success": "#FFFFFF", "info": "#24467C", "warning": "#7E4C00", "danger": "#A22239"}
+        result.setIcon(icon(glyph, color.get(tone, "#FFFFFF" if primary else "#6652C0")))
         result.setIconSize(QSize(18, 18))
     return result
+
+
+def submission_date_picker():
+    picker = QDateEdit(QDate.currentDate())
+    picker.setObjectName("submissionDate")
+    picker.setAccessibleName("Submission date")
+    picker.setCalendarPopup(True)
+    picker.setKeyboardTracking(False)
+    picker.setDisplayFormat("ddd, dd MMM yyyy")
+    picker.setMinimumWidth(188)
+    calendar = picker.calendarWidget()
+    calendar.setObjectName("submissionCalendar")
+    calendar.setMinimumSize(342, 260)
+    calendar.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+    header = QTextCharFormat()
+    header.setBackground(QColor("#F6F3FC"))
+    header.setForeground(QColor("#59536F"))
+    header.setFontWeight(QFont.Weight.DemiBold.value)
+    calendar.setHeaderTextFormat(header)
+    weekend = QTextCharFormat()
+    weekend.setForeground(QColor("#66528A"))
+    calendar.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, weekend)
+    calendar.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, weekend)
+    highlight_submission_dates(picker, [])
+    return picker
+
+
+def highlight_submission_dates(picker, pending_dates):
+    calendar = picker.calendarWidget()
+    calendar.setDateTextFormat(QDate(), QTextCharFormat())
+    today = QDate.currentDate()
+    today_format = QTextCharFormat()
+    today_format.setFontWeight(QFont.Weight.Bold.value)
+    today_format.setFontUnderline(True)
+    today_format.setForeground(QColor("#5D46C6"))
+    calendar.setDateTextFormat(today, today_format)
+    pending_format = QTextCharFormat()
+    pending_format.setBackground(QColor("#E1F3EB"))
+    pending_format.setForeground(QColor("#235C47"))
+    pending_format.setFontWeight(QFont.Weight.DemiBold.value)
+    for date in pending_dates:
+        if date.isValid():
+            pending_format.setFontUnderline(date == today)
+            calendar.setDateTextFormat(date, pending_format)
 
 
 def card(title=None):

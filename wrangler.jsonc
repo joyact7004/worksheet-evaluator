@@ -1,0 +1,30 @@
+{
+  "name": "worksheet-evaluator",
+  "main": "deploy/worker.mjs",
+  "compatibility_date": "2026-12-22",
+  "observability": { "enabled": true },
+  "containers": [
+    {
+      "class_name": "WorksheetBackend",
+      "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "./Dockerfile" } }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "BACKEND", "class_name": "WorksheetBackend" }]
+  },
+  "exports": {
+    "WorksheetBackend": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "vars": {
+    "DATABASE_SCHEMA": "alc_evaluator",
+    "STORAGE_BACKEND": "gcs",
+    "GCS_BUCKET": "aveti-a3d1c.firebasestorage.app",
+    "GOOGLE_CLOUD_PROJECT": "aveti-a3d1c",
+    "OBJECT_PREFIX": "alc",
+    "CENTER_TIMEZONE": "Asia/Kolkata"
+  },
+  "secrets": {
+    "required": ["DATABASE_URL", "GCS_SERVICE_ACCOUNT_JSON"]
+  }
+}
