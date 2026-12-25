@@ -7,9 +7,9 @@ ALC Learn | Windows x64 test build
 2. Extract the whole ZIP. Open the "ALC Learn" folder and double-click
    "ALC Learn.exe". Keep the grading worker and the _internal folder beside it.
    The build includes Python, Qt and the PDF renderer.
-3. Sign in with your ALC admin account. The default backend is
-   https://worksheet-evaluator-1.onrender.com. The sign-in screen lets you
-   change it.
+3. Sign in with your ALC admin account. The app connects to
+   https://worksheet-evaluator-1.onrender.com. Teachers use that address
+   in a browser.
 4. In Answer keys, click Open answer-key folder. Copy the contents of your
    existing answer_keys folder there, preserving its class, subject, chapter
    and worksheet names. The expected layout is:

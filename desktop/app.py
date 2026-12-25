@@ -1,38 +1,35 @@
-"""ALC Admin and Teacher desktop application."""
+"""ALC admin desktop application."""
 
 import json
-import math
 from pathlib import Path
 import sys
 from uuid import uuid4
 
-import httpx
 from PyQt6.QtCore import QDate, QObject, QRunnable, QSize, QThreadPool, QTimer, Qt, QUrl, pyqtSignal
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
-    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QScrollArea, QSplitter,
-    QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget, QDialog, QProgressBar,
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMainWindow, QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget, QDialog, QProgressBar,
 )
 from PyQt6.QtGui import QColor, QPixmap, QDesktopServices
 from io import BytesIO
-import socket
+from urllib.parse import urlencode
 
-from api_batch_runner import BackendClient, run_api_batch, write_json, discover_keys, KEY_FOLDER
-from app_paths import DATA_ROOT, PACKAGED
+from api_batch_runner import ApiError, BackendClient, run_api_batch, write_json, discover_keys, KEY_FOLDER
+from app_paths import DATA_ROOT
 from batch_telemetry import BatchTelemetry, STEP_LABELS, TRACE_FILE
 from .widgets import (
-    ImageViewer, button, card, configure_style, highlight_submission_dates, icon, label, metric, rows,
+    button, card, configure_style, highlight_submission_dates, icon, label, metric, rows,
     selected, submission_date_picker, table, worksheet_art,
 )
 from .management import ManagementPage
 from .batch_steps import BatchModelDialog, BatchStepsDialog, duration, tokens, tracked_time
 from .identity import SubmissionIdentityDialog
-from .report import render_report
+from .worksheet import WorksheetPage
 from evaluation_log import LOG_PATH as EVALUATION_LOG_PATH, record_evaluation_event
 
 
 REGISTRY_FILE = DATA_ROOT / "backend-data" / "desktop-key-registry.json"
-DEMO_ACCOUNTS = DATA_ROOT / "backend-data" / "test-accounts.json"
+BACKEND_URL = "https://worksheet-evaluator-1.onrender.com/"
 BATCH_OUTPUT = DATA_ROOT / "output" / "desktop-batches"
 
 
@@ -89,12 +86,11 @@ class LoginPage(QWidget):
         title = label("More time\nfor learning.", wrap=True)
         title.setStyleSheet("font-size: 43px; font-weight: 750; color: white;")
         left.addWidget(title)
-        sub = label("Evaluate worksheets, review learning progress and deliver feedback in one workspace.", wrap=True)
+        sub = label("Run worksheet batches and manage your center.", wrap=True)
         sub.setStyleSheet("font-size: 16px; color: #E1D9FA;")
         left.addWidget(sub)
         left.addWidget(worksheet_art())
         left.addStretch()
-        left.addWidget(label("Worksheet evaluation for teachers and center managers", wrap=True))
         outer.addWidget(brand, 5)
         form_wrap = QWidget()
         form_layout = QVBoxLayout(form_wrap)
@@ -104,10 +100,7 @@ class LoginPage(QWidget):
         layout.setContentsMargins(31, 30, 31, 30)
         layout.setSpacing(12)
         layout.addWidget(label("Welcome back", "title"))
-        layout.addWidget(label("Sign in to your ALC workspace.", "muted", True))
-        layout.addWidget(label("Backend URL"))
-        self.url = QLineEdit("https://worksheet-evaluator-1.onrender.com" if PACKAGED else "http://127.0.0.1:8000")
-        layout.addWidget(self.url)
+        layout.addWidget(label("Sign in with your admin account.", "muted", True))
         layout.addWidget(label("Email"))
         self.email = QLineEdit()
         self.email.setPlaceholderText("name@example.com")
@@ -124,42 +117,32 @@ class LoginPage(QWidget):
         layout.addWidget(self.signin)
         self.error = label("", "warning", True)
         layout.addWidget(self.error)
-        if DEMO_ACCOUNTS.exists():
-            layout.addWidget(label("Local demo accounts", "muted"))
-            demos = QHBoxLayout()
-            for role in ("admin", "teacher"):
-                control = button(f"Demo {role}")
-                control.clicked.connect(lambda checked=False, r=role: self.demo(r))
-                demos.addWidget(control)
-            layout.addLayout(demos)
         form_layout.addWidget(form)
         form_layout.addStretch()
         outer.addWidget(form_wrap, 5)
 
-    def demo(self, role):
+    def sign_in(self):
         if not self.signin.isEnabled():
             return
-        try:
-            account = json.loads(DEMO_ACCOUNTS.read_text(encoding="utf-8"))[role]
-            self.email.setText(account["email"])
-            self.password.setText(account["password"])
-            self.sign_in()
-        except (OSError, KeyError, ValueError) as exc:
-            self.error.setText(str(exc))
-
-    def sign_in(self):
         if not self.email.text().strip() or not self.password.text():
             self.error.setText("Enter your email and password.")
             return
         self.signin.setEnabled(False)
         self.signin.setText("Signing in…")
         self.error.setText("Connecting to backend…")
-        api, email, password = self.url.text().strip(), self.email.text().strip(), self.password.text()
+        email, password = self.email.text().strip(), self.password.text()
 
         def authenticate():
-            client = BackendClient(api, email, password)
+            client = BackendClient(BACKEND_URL, email, password)
             try:
-                return client, client.request("GET", "/auth/me")
+                user = client.request("GET", "/auth/me")
+                if user["role"] != "ADMIN":
+                    try:
+                        client.request("POST", "/auth/logout")
+                    except ApiError:
+                        pass
+                    raise PermissionError("Use an admin account to sign in to the desktop app.")
+                return client, user
             except Exception:
                 client.close()
                 raise
@@ -167,10 +150,6 @@ class LoginPage(QWidget):
         def ready(result):
             self.password.clear()
             client, user = result
-            if user["role"] not in ("ADMIN", "TEACHER"):
-                client.close()
-                self.error.setText("This desktop app supports admin and teacher accounts.")
-                return
             self.app.open_workspace(client, user)
 
         def finished():
@@ -354,13 +333,19 @@ class AdminPage(QWidget):
         uploads, upload_layout = card("Uploaded worksheets")
         upload_layout.addWidget(label("Select a worksheet to review or correct the student name and class.", "muted", True))
         self.uploads = table(["Student / Class", "Worksheet", "Status"])
-        self.uploads.doubleClicked.connect(self.edit_uploaded_identity)
+        self.uploads.doubleClicked.connect(self.open_uploaded_worksheet)
         upload_layout.addWidget(self.uploads, 1)
+        upload_actions = QHBoxLayout()
         self.edit_upload = button("Edit student details", tone="info")
         self.edit_upload.setEnabled(False)
         self.edit_upload.clicked.connect(self.edit_uploaded_identity)
+        upload_actions.addWidget(self.edit_upload)
+        self.open_upload = button("Open worksheet", glyph="document", tone="info")
+        self.open_upload.setEnabled(False)
+        self.open_upload.clicked.connect(self.open_uploaded_worksheet)
+        upload_actions.addWidget(self.open_upload)
         self.uploads.itemSelectionChanged.connect(self.update_upload_selection)
-        upload_layout.addWidget(self.edit_upload)
+        upload_layout.addLayout(upload_actions)
         self.batch_tabs.addTab(uploads, "Uploads")
         panes.addWidget(self.batch_tabs)
         batch, bx = card("Selected batch")
@@ -393,7 +378,7 @@ class AdminPage(QWidget):
         self.items = table(["Student / Class", "Worksheet", "Progress", "Score", "Tokens"])
         self.items.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.items.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.items.doubleClicked.connect(self.open_evaluation)
+        self.items.doubleClicked.connect(self.open_batch_worksheet)
         bx.addWidget(self.items)
         self.failure_detail = label("", "warning", True)
         self.failure_detail.hide()
@@ -411,9 +396,10 @@ class AdminPage(QWidget):
         self.edit_batch_identity.setEnabled(False)
         self.edit_batch_identity.clicked.connect(self.edit_selected_batch_identity)
         item_actions.addWidget(self.edit_batch_identity)
-        review = button("View selected evaluation", tone="info")
-        review.clicked.connect(self.open_evaluation)
-        item_actions.addWidget(review)
+        self.open_batch_item = button("Open selected worksheet", tone="info")
+        self.open_batch_item.setEnabled(False)
+        self.open_batch_item.clicked.connect(self.open_batch_worksheet)
+        item_actions.addWidget(self.open_batch_item)
         bx.addLayout(item_actions)
         self.items.itemSelectionChanged.connect(self.update_batch_selection)
         panes.addWidget(batch)
@@ -426,37 +412,32 @@ class AdminPage(QWidget):
         self.refresh()
 
     def show_upload_qr(self):
-        import qrcode
-        from urllib.parse import urlsplit
-        parsed = urlsplit(self.app.login.url.text().strip())
-        host = parsed.hostname or "127.0.0.1"
-        if host in ("localhost", "127.0.0.1", "::1"):
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
-                    connection.connect(("8.8.8.8", 80))
-                    host = connection.getsockname()[0]
-            except OSError:
-                self.app.notify("Enter a backend URL reachable from the phone.")
-                return
-        from urllib.parse import quote
-        authority = f"[{host}]" if ":" in host else host
-        if parsed.port is not None:
-            authority += f":{parsed.port}"
-        address = f"{parsed.scheme}://{authority}/upload?center={quote(self.app.user['center_id'], safe='')}"
+        center_id = (self.app.user or {}).get("center_id")
+        if not center_id:
+            self.app.notify("Your session is missing a center. Sign in again to get the upload link.")
+            return
+        address = f"{BACKEND_URL.rstrip('/')}/upload?{urlencode({'center': center_id})}"
         dialog = QDialog(self)
         dialog.setWindowTitle("Student upload QR")
         layout = QVBoxLayout(dialog)
         layout.addWidget(label("Scan to upload a worksheet", "heading"))
-        image = qrcode.make(address)
-        data = BytesIO()
-        image.save(data, format="PNG")
-        pixmap = QPixmap()
-        pixmap.loadFromData(data.getvalue())
-        picture = QLabel()
-        picture.setPixmap(pixmap.scaled(300, 300, Qt.AspectRatioMode.KeepAspectRatio))
-        layout.addWidget(picture, alignment=Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(label(address, "muted", True))
-        layout.addWidget(label("The phone and backend must be able to reach this address.", "muted", True))
+        try:
+            import qrcode
+
+            with BytesIO() as data:
+                qrcode.make(address).save(data, format="PNG")
+                pixmap = QPixmap()
+                if not pixmap.loadFromData(data.getvalue()):
+                    raise ValueError("Could not decode the QR image.")
+            picture = QLabel()
+            picture.setPixmap(pixmap.scaled(300, 300, Qt.AspectRatioMode.KeepAspectRatio))
+            layout.addWidget(picture, alignment=Qt.AlignmentFlag.AlignCenter)
+        except Exception as error:
+            record_evaluation_event("upload_qr_failed", detail=error)
+            layout.addWidget(label("The QR image could not be displayed. Copy the upload link below.", "warning", True))
+        link = label(address, "muted", True)
+        link.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(link)
         dialog.exec()
 
     def selected_date(self):
@@ -671,6 +652,7 @@ class AdminPage(QWidget):
 
     def update_batch_selection(self):
         item = self.batch_items.get(selected(self.items))
+        self.open_batch_item.setEnabled(bool(item))
         self.edit_batch_identity.setEnabled(bool(item and item.get("guest")))
         failed = bool(item and item["state"] == "FAILED")
         progress = self.batch_item_progress(item) if item else ""
@@ -690,6 +672,7 @@ class AdminPage(QWidget):
 
     def update_upload_selection(self):
         item = self.upload_items.get(selected(self.uploads))
+        self.open_upload.setEnabled(bool(item))
         self.edit_upload.setEnabled(bool(item and item.get("guest")))
 
     def student_class_label(self, item):
@@ -835,492 +818,15 @@ class AdminPage(QWidget):
         self.app.submit(lambda: self.app.client.request("GET", f"/admin/batches/{bid}"),
                         self.set_batch, self.app.notify, lambda: setattr(self, "polling", False))
 
-    def open_evaluation(self):
+    def open_batch_worksheet(self):
         item = self.batch_items.get(selected(self.items))
-        if item and item.get("evaluation_id"):
-            self.app.open_review(item["evaluation_id"], item, admin=True)
-        else:
-            self.app.notify("Select an evaluated submission.")
-
-
-class TeacherPage(QWidget):
-    def __init__(self, app):
-        super().__init__()
-        self.app = app
-        self.evaluations = []
-        layout = QVBoxLayout(self)
-        layout.setSpacing(14)
-        header = QHBoxLayout()
-        heading = QVBoxLayout()
-        heading.setSpacing(5)
-        heading.addWidget(label("Review queue", "title"))
-        heading.addWidget(label("Review student work and approve feedback for your classes.", "muted", True))
-        header.addLayout(heading, 1)
-        header.addStretch()
-        refresh = button("Refresh", glyph="refresh", tone="info")
-        refresh.clicked.connect(self.refresh)
-        header.addWidget(refresh, alignment=Qt.AlignmentFlag.AlignVCenter)
-        layout.addLayout(header)
-        metrics = QHBoxLayout()
-        for name, attr, tone, glyph in (("Awaiting approval", "pending", "lavender", "clock"),
-                                        ("AI review flags", "flagged", "amber", "flag"),
-                                        ("Approved", "approved", "mint", "check")):
-            pane, value = metric(name, tone, glyph)
-            setattr(self, attr, value)
-            metrics.addWidget(pane)
-        layout.addLayout(metrics)
-        pane, box = card("Class evaluations")
-        filters = QHBoxLayout()
-        filters.addWidget(label("Class", "muted"))
-        self.classes = QComboBox()
-        self.classes.addItem("All assigned classes", None)
-        self.classes.currentIndexChanged.connect(self.refresh)
-        filters.addWidget(self.classes)
-        filters.addWidget(label("Status", "muted"))
-        self.filter = QComboBox()
-        for name, value in (("All results", None), ("Awaiting approval", "PENDING_REVIEW"), ("Approved", "APPROVED")):
-            self.filter.addItem(name, value)
-        self.filter.currentIndexChanged.connect(self.show_rows)
-        filters.addWidget(self.filter)
-        filters.addStretch()
-        box.addLayout(filters)
-        self.table = table(["Student", "Worksheet", "Subject", "AI score", "Final score", "Review", "Publication"])
-        for column in (2, 3, 4, 5, 6):
-            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.doubleClicked.connect(self.open_selected)
-        box.addWidget(self.table)
-        self.empty_state = label("", "muted", True)
-        box.addWidget(self.empty_state)
-        review = button("Open selected evaluation", tone="info")
-        review.clicked.connect(self.open_selected)
-        box.addWidget(review, alignment=Qt.AlignmentFlag.AlignRight)
-        layout.addWidget(pane, 1)
-        self.refresh()
-
-    def set_classes(self, classes):
-        current = self.classes.currentData()
-        self.classes.blockSignals(True)
-        self.classes.clear()
-        self.classes.addItem("All assigned classes", None)
-        for item in classes:
-            self.classes.addItem(item["name"], item["id"])
-        index = self.classes.findData(current)
-        self.classes.setCurrentIndex(max(0, index))
-        self.classes.blockSignals(False)
-
-    def refresh(self, *_):
-        classroom = self.classes.currentData()
-        client = self.app.client
-        def fetch():
-            return (client.request("GET", "/classes"),
-                    client.request("GET", "/teacher/evaluations", params={"class_id": classroom} if classroom else {}))
-        def apply(result):
-            if classroom != self.classes.currentData():
-                return
-            self.set_classes(result[0])
-            if classroom != self.classes.currentData():
-                self.refresh()
-            else:
-                self.set_evaluations(result[1])
-        self.app.submit(fetch, apply)
-
-    def set_evaluations(self, evaluations):
-        self.evaluations = evaluations
-        self.show_rows()
-
-    def show_rows(self, *_):
-        self.pending.setText(str(sum(e["approval_status"] == "PENDING_REVIEW" for e in self.evaluations)))
-        self.flagged.setText(str(sum(bool(e["ai_needs_review"]) for e in self.evaluations)))
-        self.approved.setText(str(sum(e["approval_status"] == "APPROVED" for e in self.evaluations)))
-        status = self.filter.currentData()
-        visible = [e for e in self.evaluations if status is None or e["approval_status"] == status]
-        rows(self.table, [(e["id"], [e["student_name"], e["worksheet_title"], e["subject"],
-                                    f"{e['ai_score']:g}/{e['max_score']:g}", f"{e['final_score']:g}/{e['max_score']:g}",
-                                    "Flagged" if e["ai_needs_review"] else "Clear",
-                                    "Approved" if e["approval_status"] == "APPROVED" else "Pending review"])
-                          for e in visible])
-        self.empty_state.setText("No evaluations match this filter." if not visible else f"{len(visible)} evaluation(s) · Select a row to review.")
-
-    def open_selected(self):
-        eid = selected(self.table)
-        item = next((e for e in self.evaluations if e["id"] == eid), None)
         if item:
-            self.app.open_review(eid, item, admin=False)
+            self.app.open_worksheet(item)
 
-
-class ReviewPage(QWidget):
-    def __init__(self, app, eid, metadata, admin=False):
-        super().__init__()
-        self.app, self.eid, self.metadata, self.admin = app, eid, metadata, admin
-        self.detail = None
-        self.busy = True
-        layout = QVBoxLayout(self)
-        top = QHBoxLayout()
-        back = button("‹ Back")
-        back.clicked.connect(app.close_review)
-        top.addWidget(back)
-        self.title = label(metadata.get("worksheet_title", "Worksheet review"), "title", True)
-        top.addWidget(self.title, 1)
-        self.status = label("Loading…", "badge")
-        top.addWidget(self.status)
-        layout.addLayout(top)
-        self.subtitle = label(f"{metadata.get('student_name', 'Student')} · {metadata.get('subject', '')}", "muted")
-        layout.addWidget(self.subtitle)
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        original, ob = card("Original worksheet")
-        self.viewer = ImageViewer()
-        ob.addWidget(self.viewer, 1)
-        splitter.addWidget(original)
-        right, rb = card("Evaluation")
-        metrics = QHBoxLayout()
-        first, self.ai_score = metric("AI score", "blue", "document")
-        second, self.final_score = metric("Final score", "mint", "check")
-        metrics.addWidget(first)
-        metrics.addWidget(second)
-        rb.addLayout(metrics)
-        self.flags = label("", "warning", True)
-        rb.addWidget(self.flags)
-        self.tabs = QTabWidget()
-        assessment = QWidget()
-        assess = QVBoxLayout(assessment)
-        self.ai_remarks = label("", "muted", True)
-        assess.addWidget(self.ai_remarks)
-        self.question_table = table(["Question", "AI mark", "Final mark", "Review"])
-        self.question_table.itemSelectionChanged.connect(self.show_question)
-        self.mark_inputs = {}
-        self.draft_marks = {}
-        assess.addWidget(self.question_table, 3)
-        self.question_text = QTextEdit()
-        self.question_text.setReadOnly(True)
-        assess.addWidget(self.question_text, 2)
-        self.tabs.addTab(assessment, "Question marks" if not admin else "Assessment")
-        review = QWidget()
-        review.setObjectName("tabContent")
-        review_layout = QVBoxLayout(review)
-        review_layout.setSpacing(8)
-        self.mark_summary = label("The final score is calculated from the question marks.", "muted", True)
-        review_layout.addWidget(self.mark_summary)
-        review_layout.addWidget(label("Final remarks"))
-        self.remarks = QTextEdit()
-        self.remarks.setMinimumHeight(94)
-        self.remarks.setPlaceholderText("Feedback to the student")
-        review_layout.addWidget(self.remarks, 1)
-        review_layout.addWidget(label("Reason for changes"))
-        self.reason = QLineEdit()
-        self.reason.setPlaceholderText("Required when marks or remarks are changed")
-        review_layout.addWidget(self.reason)
-        self.confirmed = QCheckBox("I have reviewed the flagged answers")
-        review_layout.addWidget(self.confirmed)
-        feedback = QWidget()
-        feedback.setObjectName("tabContent")
-        feedback_layout = QVBoxLayout(feedback)
-        feedback_layout.setContentsMargins(10, 10, 10, 10)
-        feedback_layout.setSpacing(7)
-        feedback_layout.addWidget(label("Save reusable grading guidance for the same class and key. It becomes available after teacher approval.", "muted", True))
-        self.feedback_scope = QComboBox()
-        feedback_layout.addWidget(self.feedback_scope)
-        self.feedback_text = QTextEdit()
-        self.feedback_text.setMinimumHeight(78)
-        self.feedback_text.setMaximumHeight(122)
-        self.feedback_text.setPlaceholderText("Example: Accept H as an abbreviation for hydrogen in this question.")
-        feedback_layout.addWidget(self.feedback_text, 2)
-        self.save_feedback = button("Save improvement", tone="success")
-        self.save_feedback.clicked.connect(self.save_improvement)
-        feedback_layout.addWidget(self.save_feedback, alignment=Qt.AlignmentFlag.AlignRight)
-        feedback_layout.addWidget(label("Recorded improvements", "heading"))
-        self.feedback_history = QTextEdit()
-        self.feedback_history.setMinimumHeight(55)
-        self.feedback_history.setReadOnly(True)
-        feedback_layout.addWidget(self.feedback_history, 2)
-        control = QHBoxLayout()
-        self.save = button("Save changes", tone="success")
-        self.approve = button("Approve && publish", tone="success")
-        self.report = button("Open approved report", tone="info")
-        self.report.clicked.connect(self.open_report)
-        self.save.clicked.connect(lambda: self.save_review(False))
-        self.approve.clicked.connect(lambda: self.save_review(True))
-        control.addWidget(self.save)
-        control.addWidget(self.approve)
-        control.addWidget(self.report)
-        if not admin:
-            for content, title in ((review, "Teacher review"), (feedback, "Improve AI evaluation")):
-                surface = QScrollArea()
-                surface.setWidgetResizable(True)
-                surface.setWidget(content)
-                self.tabs.addTab(surface, title)
-        audit = QTextEdit()
-        audit.setReadOnly(True)
-        self.audit = audit
-        self.tabs.addTab(audit, "Audit history")
-        rb.addWidget(self.tabs, 1)
-        if not admin:
-            rb.addLayout(control)
-        splitter.addWidget(right)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 1)
-        layout.addWidget(splitter, 1)
-        self.save.setEnabled(False)
-        self.approve.setEnabled(False)
-        self.report.setEnabled(False)
-        self.save_feedback.setEnabled(False)
-        self.load()
-
-    def load(self):
-        client, eid = self.app.client, self.eid
-        route = "admin" if self.admin else "teacher"
-
-        def fetch():
-            detail = client.request("GET", f"/{route}/evaluations/{eid}")
-            images = []
-            for page in detail["pages"]:
-                try:
-                    response = httpx.get(page["url"], timeout=30, follow_redirects=True)
-                    response.raise_for_status()
-                    images.append(response.content)
-                except httpx.HTTPError:
-                    images.append(b"")
-            return detail, images
-
-        def ready(value):
-            detail, images = value
-            self.detail = detail
-            self.viewer.set_images(images)
-            self.set_detail(detail)
-
-        self.loading = True
-        self.set_review_busy(True)
-
-        def finished():
-            self.loading = False
-            self.set_review_busy(False)
-
-        self.app.submit(fetch, ready, self.app.notify, finished)
-
-    def set_detail(self, detail):
-        prior_question = selected(self.question_table)
-        had_scope = self.feedback_scope.count() > 0
-        prior_scope = self.feedback_scope.currentData()
-        self.detail = detail
-        self.metadata["student_name"] = detail.get("student_name", self.metadata.get("student_name", "Student"))
-        self.subtitle.setText(f"{self.metadata['student_name']} · {detail.get('subject', '')}")
-        self.title.setText(detail["worksheet_title"])
-        self.status.setText("Published" if detail["approval_status"] == "APPROVED" else "Pending teacher approval")
-        self.status.setProperty("state", "approved" if detail["approval_status"] == "APPROVED" else "pending")
-        self.status.style().unpolish(self.status)
-        self.status.style().polish(self.status)
-        self.ai_score.setText(f"{detail['ai_score']:g}/{detail['max_score']:g}")
-        items = detail["ai_raw_json"]["items"]
-        stored_marks = detail.get("final_question_marks")
-        self.draft_marks = dict(stored_marks if stored_marks is not None else
-                                {i["question_id"]: i["awarded_marks"] for i in items})
-        self.mark_inputs = {}
-        self.ai_remarks.setText(detail["ai_remarks"])
-        flags = sum(i["review_required"] for i in items)
-        self.flags.setText(f"{flags} item(s) flagged for teacher review" if flags else "No AI review flags")
-        self.question_table.setRowCount(0)
-        rows(self.question_table, [(i["question_id"], [i["question_id"], f"{i['awarded_marks']:g}/{i['max_marks']:g}",
-                                                       f"{self.draft_marks[i['question_id']]:g}" if stored_marks is not None else "—",
-                                                       "Review" if i["review_required"] else "Clear"]) for i in items])
-        if not self.admin:
-            for index, item in enumerate(items):
-                qid = item["question_id"]
-                spin = QDoubleSpinBox()
-                is_binary = detail.get("question_types", {}).get(qid) == "true_false"
-                spin.setDecimals(0 if is_binary else 6)
-                spin.setStyleSheet("padding: 2px 5px;")
-                spin.setSingleStep(1 if is_binary else 0.5)
-                spin.setRange(0, item["max_marks"])
-                spin.setValue(self.draft_marks[qid])
-                spin.setSuffix(f" / {item['max_marks']:g}")
-                spin.setKeyboardTracking(False)
-                spin.valueChanged.connect(lambda value, question=qid: self.change_mark(question, value))
-                self.question_table.setCellWidget(index, 2, spin)
-                self.mark_inputs[qid] = spin
-        self.feedback_scope.clear()
-        self.feedback_scope.addItem("Entire worksheet", None)
-        for item in items:
-            self.feedback_scope.addItem(f"Question {item['question_id']}", item["question_id"])
-        self.show_feedback(detail.get("improvement_feedback", []))
-        if items:
-            index = next((n for n, item in enumerate(items) if item["question_id"] == prior_question), 0)
-            self.question_table.selectRow(index)
-            self.show_question()
-        if had_scope:
-            index = self.feedback_scope.findData(prior_scope)
-            if index >= 0:
-                self.feedback_scope.setCurrentIndex(index)
-        self.update_total()
-        self.remarks.setPlainText(detail["final_remarks"])
-        self.reason.clear()
-        self.confirmed.setChecked(False)
-        self.confirmed.setVisible(bool(detail["ai_needs_review"]))
-        self.save.setEnabled(not self.admin)
-        self.approve.setEnabled(not self.admin)
-        self.report.setEnabled(detail["approval_status"] == "APPROVED")
-        self.save_feedback.setEnabled(not self.admin)
-        audit = [f"AI evaluation created: {detail['created_at']}\nAI score: {detail['ai_score']:g}/{detail['max_score']:g}"]
-        guidance = detail.get("grading_guidance")
-        if guidance:
-            audit.append(f"Grading guidance: {len(guidance['rules'])} captured teacher rule(s)\n"
-                         f"Snapshot: {guidance['snapshot_id']}\nGrader version: {guidance['grader_version']}")
-        snapshots = {entry["revision"]: entry["marks"] for entry in detail.get("question_review_history", [])}
-        previous_marks = {i["question_id"]: i["awarded_marks"] for i in items}
-        for event in detail.get("overrides", []):
-            changes = []
-            if event["revision"] in snapshots:
-                snapshot = snapshots[event["revision"]]
-                for qid, mark in snapshot.items():
-                    previous = previous_marks.get(qid) if previous_marks is not None else None
-                    if previous != mark:
-                        changes.append(f"Q {qid}: {previous if previous is not None else 'unknown'} → {mark:g}")
-                previous_marks = snapshot
-            elif event["previous_score"] != event["new_score"]:
-                previous_marks = None
-            audit.append(f"{event['created_at']}  ·  {event['action']}  ·  revision {event['revision']}\n"
-                         f"Score: {event['previous_score']:g} → {event['new_score']:g}\n{event['reason']}" +
-                         ("\n" + "\n".join(changes) if changes else ""))
-        self.audit.setPlainText("\n\n".join(audit))
-
-    def change_mark(self, qid, value):
-        self.draft_marks[qid] = value
-        self.update_total()
-
-    def update_total(self):
-        detail = self.detail
-        if not detail:
-            return
-        total = math.fsum(self.draft_marks.values())
-        if self.admin:
-            total = detail["final_score"]
-        self.final_score.setText(f"{total:g}/{detail['max_score']:g}")
-        if detail.get("final_question_marks") is None:
-            self.mark_summary.setText(f"Earlier total-only review: {detail['final_score']:g}. Check each question, then save the new breakdown.")
-        else:
-            self.mark_summary.setText(f"Question marks total: {total:g}/{detail['max_score']:g}")
-
-    def show_feedback(self, notes):
-        self.feedback_history.setPlainText("\n\n".join(
-            f"{note['teacher_name']} · {'Question ' + note['question_id'] if note['question_id'] else 'Entire worksheet'}\n"
-            f"{note['guidance']}\nSaved revision {note['source_revision']} · {note['created_at']}" for note in notes
-        ) or "No improvement guidance recorded yet.")
-
-    def show_question(self):
-        qid = selected(self.question_table)
-        if self.detail and qid:
-            item = next((i for i in self.detail["ai_raw_json"]["items"] if i["question_id"] == qid), None)
-            if item:
-                if hasattr(self, "feedback_scope") and not self.feedback_text.toPlainText().strip():
-                    index = self.feedback_scope.findData(qid)
-                    if index >= 0:
-                        self.feedback_scope.setCurrentIndex(index)
-                self.question_text.setPlainText(
-                    f"Question {qid}\nStudent answer: {item['student_answer']}\n\n"
-                    f"Expected answer: {item['expected_answer']}\n\n"
-                    f"AI feedback: {item['reason']}\nEvidence: {item['evidence']}" +
-                    (f"\n\nReview flag: {item['review_reason']}" if item["review_required"] else "")
-                )
-
-    def save_improvement(self):
-        detail = self.detail
-        if not detail or self.admin or self.busy:
-            return
-        guidance = self.feedback_text.toPlainText().strip()
-        if not guidance:
-            self.app.notify("Enter improvement guidance first.")
-            return
-        if self.draft_marks != detail.get("final_question_marks"):
-            self.app.notify("Save the question marks before recording guidance.")
-            self.tabs.setCurrentIndex(1)
-            return
-        payload = {"revision": detail["revision"], "question_id": self.feedback_scope.currentData(),
-                   "guidance": guidance}
-        client, eid = self.app.client, self.eid
-        self.set_review_busy(True)
-
-        def save():
-            client.request("POST", f"/teacher/evaluations/{eid}/improvement-feedback", json=payload)
-            return client.request("GET", f"/teacher/evaluations/{eid}")
-
-        def saved(result):
-            self.feedback_text.clear()
-            self.detail["improvement_feedback"] = result["improvement_feedback"]
-            self.show_feedback(result["improvement_feedback"])
-            self.app.notify("Improvement saved. Approved reviews can guide future batches.")
-
-        self.app.submit(save, saved, self.app.notify, lambda: self.set_review_busy(False))
-
-    def set_review_busy(self, busy):
-        self.busy = busy
-        for widget in (self.save, self.approve, self.save_feedback, self.remarks, self.reason,
-                       self.confirmed, self.feedback_text, self.feedback_scope, *self.mark_inputs.values()):
-            widget.setEnabled(not busy and not self.admin and self.detail is not None)
-        self.report.setEnabled(not busy and bool(self.detail) and self.detail["approval_status"] == "APPROVED")
-
-    def write_report(self):
-        directory = DATA_ROOT / "backend-data" / "reports"
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"evaluation-{self.eid}-revision-{self.detail['revision']}.html"
-        path.write_text(render_report(self.detail, self.metadata), encoding="utf-8")
-        return path
-
-    def open_report(self):
-        try:
-            path = self.write_report()
-            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-                self.app.notify(f"Report saved to {path}")
-        except (OSError, ValueError) as exc:
-            self.app.notify(f"Could not create report: {exc}")
-
-    def save_review(self, approve):
-        detail = self.detail
-        if not detail or self.admin or self.busy:
-            return
-        marks, remarks, reason = dict(self.draft_marks), self.remarks.toPlainText(), self.reason.text().strip()
-        changed = marks != detail.get("final_question_marks") or remarks != detail["final_remarks"]
-        if changed and not reason:
-            self.app.notify("Enter a reason for the changed marks or remarks.")
-            self.tabs.setCurrentIndex(1)
-            return
-        if approve and detail["ai_needs_review"] and not self.confirmed.isChecked():
-            self.app.notify("Acknowledge the flagged answers before approving.")
-            self.tabs.setCurrentIndex(1)
-            return
-        if not changed and not approve:
-            self.app.notify("No changes to save.")
-            return
-        self.set_review_busy(True)
-        client, eid, confirmed = self.app.client, self.eid, self.confirmed.isChecked()
-
-        def save():
-            revision = detail["revision"]
-            if changed:
-                response = client.request("PUT", f"/teacher/evaluations/{eid}/question-review",
-                                          json={"revision": revision, "marks": [{"question_id": qid, "final_marks": mark}
-                                                                              for qid, mark in marks.items()],
-                                                "final_remarks": remarks, "reason": reason})
-                revision = response["revision"]
-            if approve:
-                client.request("POST", f"/teacher/evaluations/{eid}/approve",
-                               json={"revision": revision, "review_confirmed": confirmed})
-            return client.request("GET", f"/teacher/evaluations/{eid}")
-
-        def saved(result):
-            self.set_detail(result)
-            if approve:
-                try:
-                    path = self.write_report()
-                    self.app.notify(f"Approved. HTML report saved to {path}")
-                except (OSError, ValueError) as exc:
-                    self.app.notify(f"Approved, but report creation failed: {exc}")
-            else:
-                self.app.notify("Changes saved. Approval required.")
-
-        # Refresh on failure because saving marks may have succeeded before approval failed.
-        def failed(message):
-            self.app.notify(message)
-            self.load()
-
-        self.app.submit(save, saved, failed, lambda: self.set_review_busy(False) if not self.loading else None)
+    def open_uploaded_worksheet(self):
+        item = self.upload_items.get(selected(self.uploads))
+        if item:
+            self.app.open_worksheet(item)
 
 
 class MainWindow(QMainWindow):
@@ -1333,6 +839,7 @@ class MainWindow(QMainWindow):
         self.tasks = set()
         self.client = None
         self.user = None
+        self.admin = None
         self.registry = read_registry()
         self.review = None
         self.root = QStackedWidget()
@@ -1416,23 +923,17 @@ class MainWindow(QMainWindow):
         self.workspace_header = QWidget()
         top = QHBoxLayout(self.workspace_header)
         top.setContentsMargins(10, 0, 10, 0)
-        top.addWidget(label(user["role"].title() + " workspace", "muted"))
+        top.addWidget(label("Admin workspace", "muted"))
         top.addStretch()
         top.addWidget(label("Signed in", "status"))
         body.addWidget(self.workspace_header)
         self.pages = QStackedWidget()
         body.addWidget(self.pages, 1)
-        self.admin = None
-        self.teacher = None
-        if user["role"] == "ADMIN":
-            self.admin = AdminPage(self)
-            self.library = KeyLibrary(self)
-            self.management = ManagementPage(self)
-            entries = [("Batch dashboard", self.admin, "dashboard"), ("Answer keys", self.library, "book"),
-                       ("Classes && teachers", self.management, "users")]
-        else:
-            self.teacher = TeacherPage(self)
-            entries = [("Review queue", self.teacher, "check")]
+        self.admin = AdminPage(self)
+        self.library = KeyLibrary(self)
+        self.management = ManagementPage(self)
+        entries = [("Batch dashboard", self.admin, "dashboard"), ("Answer keys", self.library, "book"),
+                   ("Classes && teachers", self.management, "users")]
         for text, page, glyph in entries:
             self.pages.addWidget(page)
             control = button(text)
@@ -1450,7 +951,7 @@ class MainWindow(QMainWindow):
         profile_box.setContentsMargins(12, 11, 12, 11)
         profile_box.setSpacing(4)
         profile_box.addWidget(label(user["name"], wrap=True))
-        profile_box.addWidget(label(user["role"].title(), "muted"))
+        profile_box.addWidget(label("Admin", "muted"))
         side.addWidget(profile)
         logout = button("Sign out", glyph="logout")
         logout.setObjectName("nav")
@@ -1482,20 +983,22 @@ class MainWindow(QMainWindow):
         if getattr(self, "management", None) is page:
             self.management.refresh()
 
-    def open_review(self, eid, metadata, admin):
-        self.review = ReviewPage(self, eid, metadata, admin)
+    def open_worksheet(self, item):
+        if self.review is not None:
+            return
+        self.review = WorksheetPage(self, item)
         self.pages.addWidget(self.review)
         self.pages.setCurrentWidget(self.review)
         self.sidebar.hide()
         self.workspace_header.hide()
+        self.review.load()
 
     def close_review(self):
         if self.review is not None and self.review.busy:
             self.notify("Wait for the review request to finish.")
             return
-        page = self.admin if self.user["role"] == "ADMIN" else self.teacher
-        self.show_page(page)
-        page.refresh()
+        self.show_page(self.admin)
+        self.admin.refresh()
 
     def logout(self):
         if self.admin and self.admin.running:
@@ -1507,6 +1010,7 @@ class MainWindow(QMainWindow):
         client = self.client
         self.client = None
         self.user = None
+        self.admin = None
         self.review = None
         self.root.setCurrentWidget(self.login)
         self.root.removeWidget(self.workspace)
