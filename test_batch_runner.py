@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import batch_runner as batch
 import api_batch_runner as api_batch
 from batch_telemetry import BatchTelemetry, TRACE_FILE, track
+from benchmark_report import collect, token_cost
 from grade_worksheet import prepare_normalized_key, run_codex
 
 
@@ -36,6 +37,41 @@ RESULT = {
 
 
 class BatchRunnerTests(unittest.TestCase):
+    def test_desktop_report_after_resume_keeps_costs_and_missing_usage_distinct(self):
+        def simulate(*args):
+            trace = args[-1]
+            with track(trace, "grade", submission_id="private-pupil-name") as step:
+                step.model_called = True
+                step.events = self.root / "grade.events.jsonl"
+                step.events.write_text(json.dumps({"type": "turn.completed", "usage": {
+                    "input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 200,
+                }}), encoding="utf-8")
+            raise ValueError("simulated failure")
+
+        with patch.object(api_batch, "_run_api_batch", side_effect=simulate), \
+                patch.object(api_batch, "record_evaluation_event"), self.assertRaisesRegex(ValueError, "simulated failure"):
+            api_batch.run_api_batch(None, "case", {}, self.root, model="gpt-5.2-codex")
+        first = collect(self.root)
+        self.assertEqual(first["status"], "failed")
+        self.assertAlmostEqual(token_cost(first["all"], (1.75, .175, 14)), .00329)
+
+        def resume(*args):
+            with track(args[-1], "transcript") as step:
+                step.model_called = True
+            return {"batch": {"status": "DONE"}, "items": []}
+
+        with patch.object(api_batch, "_run_api_batch", side_effect=resume), \
+                patch.object(api_batch, "record_evaluation_event"):
+            api_batch.run_api_batch(None, "case", {}, self.root)
+        snapshot = collect(self.root)
+        self.assertEqual(snapshot["invocations"], 2)
+        self.assertEqual(snapshot["all"]["calls"], 2)
+        self.assertEqual(snapshot["all"]["observed"], 1)
+        self.assertIsNone(token_cost(snapshot["stages"]["transcript"], (1, 1, 1)))
+        html = (self.root / "report.html").read_text(encoding="utf-8")
+        self.assertIn("gpt-5.2-codex", html)
+        self.assertNotIn("private-pupil-name", html)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="batch-test-")
         self.addCleanup(self.temp.cleanup)
@@ -92,6 +128,21 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertEqual(requests[1].kwargs['json'], {'lease_token': 'token', 'student_name': 'Sample Student',
                          'class_label': 'Class 6', 'section': 'A'})
         self.assertEqual(requests[2].kwargs['json']['worksheet_id'], 'worksheet-1')
+
+    def test_unnumbered_chapter_end_test_requires_one_matching_identity(self):
+        heading = dict(class_label="Class 7", subject="Science", chapter="Chapter 9 - Life Processes",
+                       worksheet_title="Chapter-End Test", worksheet_number="")
+        title = "Class 7 Science — Chapter 9 — Life Processes — Chapter End Test - Key"
+        keys = {"right": title, "subject": title.replace("Science", "Social Science"),
+                "grade": title.replace("Class 7", "Class 8"), "chapter": title.replace("9", "90"),
+                "topic": title.replace("Life Processes", "Light"), "worksheet": title.replace("End Test", "Summary"),
+                "numbered": title + " Worksheet 1"}
+        self.assertEqual(api_batch.matching_keys(heading, keys), ["right"])
+        self.assertCountEqual(api_batch.matching_keys(heading, {**keys, "duplicate": title}), ["right", "duplicate"])
+        for field in ("class_label", "subject", "chapter", "worksheet_title"):
+            with self.subTest(field=field):
+                self.assertEqual(api_batch.matching_keys({**heading, field: ""}, keys), [])
+        self.assertEqual(api_batch.matching_keys({**heading, "worksheet_title": "Revision"}, keys), [])
 
     def completed_artifact(self, sid, attempt):
         directory = self.root / "submissions" / sid / f"attempt-{attempt}"

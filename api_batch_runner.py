@@ -11,12 +11,14 @@ import re
 import threading
 import time
 import tempfile
+import unicodedata
 
 import httpx
 
 import batch_runner as runner
 from app_paths import KEY_CACHE, KEY_FOLDER
 from batch_telemetry import BatchTelemetry, TRACE_FILE, track
+from benchmark_report import write_batch_report
 from grade_worksheet import key_parser_version, prepare_key, prepare_normalized_key, resolve_local_tool
 from read_worksheet_heading import read_heading
 from evaluation_log import record_evaluation_event
@@ -130,6 +132,52 @@ def download_page(url, destination):
         staging.unlink(missing_ok=True)
 
 
+def chapter_test_text(value):
+    value = unicodedata.normalize("NFKD", value.casefold())
+    value = "".join(c for c in value if not unicodedata.combining(c))
+    value = " ".join(re.findall(r"[a-z0-9]+", value))
+    value = re.sub(r"\b(?:maths|mathematics)\b", "math", value)
+    return re.sub(r"\bpart ii\b", "part 2", value)
+
+
+def matching_keys(heading, candidates):
+    if not heading["worksheet_number"].strip():
+        if chapter_test_text(heading["worksheet_title"]) != "chapter end test":
+            return []
+        grade = re.search(r"\b(?:class|grade)\s*(\d+)\b", heading["class_label"], re.I)
+        subject = chapter_test_text(heading["subject"])
+        chapter = chapter_test_text(heading["chapter"])
+        if not grade or not subject or not re.fullmatch(r"chapter\s*\d+(?: .+)?", chapter):
+            return []
+        # Match the whole subject between class and chapter: Science and Social Science
+        # can share a grade and chapter number. Include the chapter name when supplied.
+        chapter = re.sub(r"^chapter\s*", "chapter ", chapter)
+        expected = re.compile(r"\b(?:class|grade)\s*" + grade[1] + " " + re.escape(subject)
+                              + " " + re.escape(chapter) + r"\b")
+        matches = []
+        for wid, key_title in candidates.items():
+            key = chapter_test_text(key_title)
+            if (re.search(r"\bchapter end test\b", key) and expected.search(key)
+                    and not re.search(r"\bworksheet\s*\d+\b", key)):
+                matches.append(wid)
+        return matches
+
+    normalize = lambda value: re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+    title = normalize(heading["worksheet_title"])
+    subject = normalize(heading["subject"])
+    number = normalize(heading["worksheet_number"])
+    heading_class = re.search(r"\b(?:class|grade)\s*(\d+)\b", heading["class_label"], re.IGNORECASE)
+    chapter = re.search(r"\bchapter\s*(\d+)\b", heading["chapter"], re.IGNORECASE)
+    return [wid for wid, key_title in candidates.items()
+            if title and subject and number and title in normalize(key_title)
+            and subject in normalize(key_title)
+            and re.search(r"\bworksheet\s+" + re.escape(number) + r"\b", normalize(key_title))
+            and (not heading_class or not re.search(r"\bclass\s*(\d+)\b", key_title, re.IGNORECASE)
+                 or heading_class.group(1) == re.search(r"\bclass\s*(\d+)\b", key_title, re.IGNORECASE).group(1))
+            and (not chapter or not re.search(r"\bchapter\s*(\d+)\b", key_title, re.IGNORECASE)
+                 or chapter.group(1) == re.search(r"\bchapter\s*(\d+)\b", key_title, re.IGNORECASE).group(1))]
+
+
 def identify_pending(client, batch, registry, job_dir, timeout, *, model=None, trace=None, lookup_key=None):
     candidates = {}
     for wid, pdf in registry["worksheets"].items():
@@ -175,23 +223,11 @@ def identify_pending(client, batch, registry, job_dir, timeout, *, model=None, t
                         "class_label": heading["class_label"][:150], "section": heading["section"][:80],
                     })
                     item = {**item, **identity}
-                normalize = lambda value: re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
-                title = normalize(heading["worksheet_title"])
-                subject = normalize(heading["subject"])
-                number = normalize(heading["worksheet_number"])
                 selected_class = re.search(r"\b(?:class|grade)\s*(\d+)\b", item["class_name"], re.IGNORECASE)
                 heading_class = re.search(r"\b(?:class|grade)\s*(\d+)\b", heading["class_label"], re.IGNORECASE)
-                chapter = re.search(r"\bchapter\s*(\d+)\b", heading["chapter"], re.IGNORECASE)
                 if not item.get("guest") and selected_class and heading_class and selected_class.group(1) != heading_class.group(1):
                     raise ValueError("Selected class does not match worksheet heading")
-                matches = [wid for wid, key_title in candidates.items()
-                           if title and subject and number and title in normalize(key_title)
-                           and subject in normalize(key_title)
-                           and re.search(r"\bworksheet\s+" + re.escape(number) + r"\b", normalize(key_title))
-                           and (not heading_class or not re.search(r"\bclass\s*(\d+)\b", key_title, re.IGNORECASE)
-                                or heading_class.group(1) == re.search(r"\bclass\s*(\d+)\b", key_title, re.IGNORECASE).group(1))
-                           and (not chapter or not re.search(r"\bchapter\s*(\d+)\b", key_title, re.IGNORECASE)
-                                or chapter.group(1) == re.search(r"\bchapter\s*(\d+)\b", key_title, re.IGNORECASE).group(1))]
+                matches = matching_keys(heading, candidates)
                 if len(matches) != 1:
                     raise ValueError("Worksheet heading did not match exactly one configured answer key")
                 client.request("PUT", endpoint + "/identification", json={
@@ -409,8 +445,16 @@ def run_api_batch(client, batch_id, registry, job_dir, workers=2, timeout=240, *
         with runner.batch_lock(job_dir / "batch.lock"):
             trace = BatchTelemetry(job_dir / TRACE_FILE)
             model = trace.prepare(model)
-            with track(trace, "run"):
-                result = _run_api_batch(client, batch_id, registry, job_dir, workers, timeout, model, trace)
+            try:
+                with track(trace, "run", detail=f"{workers} workers; {timeout}s timeout"):
+                    result = _run_api_batch(client, batch_id, registry, job_dir, workers, timeout, model, trace)
+            finally:
+                try:
+                    write_batch_report(job_dir)
+                except Exception as exc:
+                    # A reporting failure must not retry an evaluation or mask its outcome.
+                    record_evaluation_event("benchmark_report_failed", batch_id=batch_id, detail=exc)
+                    print(f"Benchmark report unavailable: {exc}", flush=True)
     except Exception as exc:
         record_evaluation_event("batch_failed", batch_id=batch_id, detail=exc, error_type=type(exc).__name__)
         raise

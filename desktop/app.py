@@ -374,6 +374,10 @@ class AdminPage(QWidget):
         self.run_details.setEnabled(False)
         self.run_details.clicked.connect(self.show_run_details)
         telemetry_bar.addWidget(self.run_details)
+        self.benchmark_report = button("Benchmark report", glyph="document", tone="info")
+        self.benchmark_report.setEnabled(False)
+        self.benchmark_report.clicked.connect(self.open_benchmark_report)
+        telemetry_bar.addWidget(self.benchmark_report)
         bx.addLayout(telemetry_bar)
         self.items = table(["Student / Class", "Worksheet", "Progress", "Score", "Tokens"])
         self.items.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
@@ -583,6 +587,7 @@ class AdminPage(QWidget):
         if not self.current_batch_id:
             return
         job_dir = BATCH_OUTPUT / self.current_batch_id
+        self.benchmark_report.setEnabled((job_dir / "report.html").is_file())
         model, trace_rows = BatchTelemetry(job_dir / TRACE_FILE).snapshot()
         self.worksheet_steps = {}
         for step in trace_rows:
@@ -616,6 +621,12 @@ class AdminPage(QWidget):
             if token_cell.text() != token_count:
                 token_cell.setText(token_count)
                 token_cell.setToolTip(f"{token_count} recorded worksheet tokens. Open Run details for each call.")
+
+    def open_benchmark_report(self):
+        if self.current_batch_id:
+            path = BATCH_OUTPUT / self.current_batch_id / "report.html"
+            if path.is_file():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def show_run_details(self):
         bid, sid = self.current_batch_id, selected(self.items)
