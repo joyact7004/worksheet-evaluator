@@ -34,6 +34,7 @@ from .api_diagnostics import record_api_failure
 from .report_data import report_questions
 from .report_html import render_report
 from .submission_identity import UNKNOWN_NAME, UNKNOWN_CLASS, unassigned_class_id, match_class
+from .lab import LabWorker, install_lab
 
 
 TEACHER_COOKIE = "alc_teacher_session"
@@ -70,10 +71,12 @@ def create_app(settings=None):
     @asynccontextmanager
     async def lifespan(app):
         database.initialize()
-        yield
+        with lab_worker.lifespan():
+            yield
 
     app = FastAPI(title="ALC Worksheet Evaluator", version="0.1.0", lifespan=lifespan)
     storage = storage_for(settings)
+    lab_worker = LabWorker(database, storage)
     bearer = HTTPBearer(auto_error=False)
     app.state.database = database
     app.state.storage = storage
@@ -126,6 +129,7 @@ def create_app(settings=None):
     student = role("STUDENT")
     admin = role("ADMIN")
     teacher = role("TEACHER")
+    install_lab(app, database, storage, admin, lab_worker)
 
     def upload_urls(conn, submission_id):
         pages = conn.execute(

@@ -180,3 +180,44 @@ CREATE TABLE IF NOT EXISTS evaluation_grading_guidance (
     snapshot_id TEXT NOT NULL REFERENCES batch_grading_guidance(id),
     grader_version TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS lab_sources (
+    center_id TEXT NOT NULL REFERENCES centers(id),
+    sha TEXT NOT NULL,
+    title TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    page_count INTEGER NOT NULL,
+    PRIMARY KEY(center_id, sha)
+);
+CREATE TABLE IF NOT EXISTS lab_runs (
+    id TEXT PRIMARY KEY,
+    center_id TEXT NOT NULL REFERENCES centers(id),
+    user_id TEXT NOT NULL REFERENCES users(id),
+    submission_id TEXT NOT NULL REFERENCES submissions(id),
+    selection TEXT NOT NULL DEFAULT '{}',
+    revision INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(user_id, submission_id)
+);
+CREATE TABLE IF NOT EXISTS lab_attempts (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES lab_runs(id),
+    request_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    model TEXT NOT NULL,
+    source_sha TEXT,
+    input_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    elapsed REAL,
+    fx REAL NOT NULL,
+    provider TEXT,
+    generation_id TEXT,
+    usage_json TEXT,
+    raw_output TEXT,
+    output_json TEXT,
+    error TEXT,
+    UNIQUE(run_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS lab_queue_idx ON lab_attempts(status, created_at);
+CREATE INDEX IF NOT EXISTS lab_rubric_idx ON lab_attempts(source_sha, stage, status);

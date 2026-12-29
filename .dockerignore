@@ -6,3 +6,12 @@
 !backend/*.py
 !backend/*.sql
 !backend/*.html
+!backend/*.js
+!backend/*.css
+!skills/
+!skills/key-parser/
+!skills/worksheet-grader/
+!skills/*/SKILL.md
+!skills/*/references/
+!skills/*/references/*.schema.json
+!worksheet_heading.schema.json

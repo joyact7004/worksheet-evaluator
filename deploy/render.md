@@ -21,3 +21,31 @@ Render builds the image from the GitHub branch you select. Commit and push the D
 - Enter the Render base URL in the desktop app, sign in, and run a test batch through teacher approval.
 
 Render Free may take about a minute to wake after idling. [Render Free limitations](https://render.com/docs/free#spinning-down-on-idle)
+
+## Worksheet lab pilot
+
+Open `/lab` on the same service and sign in with an existing admin account.
+Set `OPENROUTER_API_KEY` in the Render service environment to enable the five model selectors' Run action.
+`LAB_INR_PER_USD` defaults to the desktop report's comparison rate of 92.31. Each attempt records its rate and
+the provider's usage and USD cost if returned. Inspect the actual provider under each model result.
+
+The existing Docker service includes Poppler for PDF rendering. A background thread consumes explicitly queued
+lab attempts from the application's database. Viewing an artifact, selecting a model, or moving between steps
+makes no inference request. One worker handles one attempt at a time per service instance. Queued clicks survive
+restarts. If a process disappears during a request, the attempt becomes interrupted after 20 minutes and the
+reviewer decides whether to rerun it. An interrupted request may already have incurred provider charges.
+
+### Working with a saved rubric
+
+Choose a student submission, run identification, inspect the header crop and select an output. In **Prepare
+rubric**, registered versions previously used by the center are available from Postgres. Selecting one reuses
+its JSON with zero new inference cost. To benchmark a parser against that version, attach the original PDF.
+The service checks its SHA-256 before saving it in private object storage. A newly added PDF also exposes
+registered versions with the same digest. For a desktop-only cache entry, select the corresponding PDF and
+use **Import cached JSON**. The import validates the rubric and source page bounds; the administrator supplies
+the association to the PDF. Imported JSON is labeled separately from a registered rubric.
+
+Fresh parses and imports are immutable lab attempts associated with that center and PDF hash. The saved versions
+can be reused on other submissions from the same center. Every grade pins its rubric version, transcript version,
+prompt and applicable guidance. Changing a selection leaves previous comparison results in history. The lab
+uses separate tables and does not publish grades or replace registered rubrics.
