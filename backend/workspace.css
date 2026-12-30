@@ -1,0 +1,106 @@
+:root {
+  color-scheme: light;
+  font: 16px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;
+  --ink: #192b48;
+  --muted: #52647d;
+  --accent: #315aa4;
+  --primary: var(--accent);
+  --primary-dark: #24467c;
+  --navy: #172d50;
+  --tint: #eaf1ff;
+  --line: #d8e3f2;
+  --border: var(--line);
+  --paper: white;
+  --bg: #f4f7fc;
+  --focus: #507ccd;
+  --rail-width: 238px;
+  color: var(--ink);
+  background: var(--bg);
+}
+* { box-sizing:border-box; }
+body { margin:0; }
+[hidden] { display:none!important; }
+button,input,textarea,select { font:inherit; }
+:where(button,a,input,select,textarea,summary):focus-visible { outline:3px solid var(--focus); outline-offset:3px; }
+.ws-shell:not(.signed-out) { padding-left:var(--rail-width); }
+.ws-shell main { width:100%; max-width:1480px; margin:0 auto; padding:36px clamp(20px,3vw,52px) 56px; }
+.ws-shell h1 { font:700 clamp(1.8rem,3.5vw,2.45rem)/1.15 "Segoe UI",system-ui,sans-serif; letter-spacing:-.042em; }
+.ws-shell h2 { font-family:inherit; font-weight:650; letter-spacing:-.025em; line-height:1.25; }
+.ws-shell:not(.signed-out) h1 { margin:4px 0 10px; }
+.ws-shell .eyebrow { margin:0 0 7px; color:var(--muted); font-size:.81rem; font-weight:600; }
+.ws-shell .page-title { border-bottom:1px solid var(--line); margin:0 0 23px; padding:0 0 17px; }
+.ws-shell .page-title > p:last-child:not(.eyebrow) { margin:4px 0 0; color:var(--muted); }
+.ws-shell .paper,.ws-shell .panel,.ws-shell .card { border:1px solid var(--line); border-radius:14px; background:white; box-shadow:0 3px 12px #223e6909; }
+.ws-shell main button,.ws-action {
+  background:white; border:1px solid #c6d5e9; border-radius:8px; color:var(--primary-dark);
+  padding:8px 13px; min-height:40px; font-weight:600; cursor:pointer; line-height:1.35;
+}
+.ws-action { display:inline-flex; align-items:center; justify-content:center; text-decoration:none; width:fit-content; }
+.ws-shell main button:hover:not(:disabled),.ws-action:hover { background:var(--tint); border-color:#91add8; }
+.ws-shell main button.primary,.ws-shell main button.primary:hover:not(:disabled) { color:white; background:var(--accent); border-color:var(--accent); }
+.ws-shell main button.primary:hover:not(:disabled) { background:var(--primary-dark); }
+.ws-shell button:disabled { opacity:.55; cursor:default; }
+.ws-shell :is(input:not([type=checkbox]),textarea,select),.upload-ui select {
+  color:var(--ink); background:white; border:1px solid #bdcce0; border-radius:8px; min-width:0; max-width:100%; padding:9px 11px;
+}
+.ws-shell input[type=checkbox] { accent-color:var(--accent); width:17px; height:17px; }
+.ws-shell :is(a,button,input,select,textarea,summary):focus-visible,.upload-ui :focus-visible,.auth-ui :focus-visible { outline:3px solid var(--focus); outline-offset:2px; }
+.ws-shell input[type=file]::file-selector-button { font:inherit; color:var(--primary-dark); background:var(--tint); border:0; border-radius:5px; padding:5px 9px; margin-right:8px; }
+.ws-host { position:fixed; inset:0 auto 0 0; width:var(--rail-width); z-index:3; }
+.ws-rail { height:100%; display:flex; flex-direction:column; background:var(--navy); color:white; padding:24px 14px 15px; overflow:auto; }
+.ws-brand { display:flex; align-items:center; gap:12px; padding:3px 8px 25px; border-bottom:1px solid #ffffff25; }
+.ws-mark { display:grid; place-items:center; width:39px; height:39px; flex:none; border-radius:11px; background:#3d68b0; color:white; }
+.ws-brand-name { font-size:1.24rem; font-weight:700; line-height:1.3; letter-spacing:-.025em; }
+.ws-brand-name span { display:block; font-size:.77rem; font-weight:450; letter-spacing:0; color:#c0cfe5; }
+.ws-rail svg,.ws-mobile svg,.ws-close svg { width:19px; height:19px; flex:none; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round; }
+.ws-mark svg { width:24px; height:24px; }
+.ws-groups { flex:1; }
+.ws-nav { display:grid; gap:4px; margin:24px 0 0; }
+.ws-nav-label { margin:0 0 6px; padding:0 10px; color:#b4c6e2; font-size:.7rem; text-transform:uppercase; font-weight:650; letter-spacing:.095em; }
+.ws-item,.ws-nav :is(button,a) {
+  display:flex; align-items:center; gap:11px; border:1px solid transparent; border-radius:8px; background:transparent;
+  color:#e1eafb; padding:10px 11px; min-height:42px; width:100%; margin:0; text-decoration:none; text-align:left; font:550 .91rem/1.35 "Segoe UI",system-ui,sans-serif; cursor:pointer;
+}
+.ws-item:hover,.ws-nav :is(button,a):hover { background:#233e65; color:white; }
+.ws-nav [aria-current] { color:white; background:#2e5388; border-color:#476da2; box-shadow:inset 3px 0 #9cc2ff; }
+.ws-rail-footer { border-top:1px solid #ffffff25; margin-top:26px; padding-top:10px; }
+.ws-error { color:#ffd5d0; font-size:.85rem; }
+.ws-nav b { color:#bed4f5; font-size:.76rem; font-variant-numeric:tabular-nums; }
+.ws-mobile,.ws-drawer,.signed-out :is(.ws-host,.ws-mobile) { display:none; }
+.ws-shell .ws-drawer { color:white; padding:0; border:0; border-radius:0; background:var(--navy); }
+.ws-shell .ws-drawer::backdrop { background:#11213b88; }
+.ws-drawer .ws-close { position:absolute; right:8px; top:8px; display:grid; place-items:center; width:34px; height:34px; background:transparent; border:0; color:white; cursor:pointer; }
+body:has(.ws-drawer[open]) { overflow:hidden; }
+.auth-ui { background:var(--bg); color:var(--ink); }
+.auth-ui header,.auth-card .auth-brand { background:linear-gradient(145deg,var(--navy),#315b99); }
+.auth-ui main,.auth-card { border:1px solid var(--line); border-radius:18px; background:white; box-shadow:0 12px 42px #162d5014; }
+.auth-ui button { background:var(--accent); }
+.auth-ui button:hover { background:var(--primary-dark); }
+.auth-ui .hint { color:var(--muted); }
+.upload-ui { --lavender:var(--tint); background:var(--bg); color:var(--ink); }
+.upload-ui .capture-hero { background:linear-gradient(145deg,var(--navy),#315b99); }
+.upload-ui :is(.tip,.text-btn,.secondary,.photo-actions button,.summary,.camera-btn) { color:var(--primary-dark); }
+.upload-ui .capture-hero p { color:#e1ecff; }
+.upload-ui .camera-btn,.upload-ui .photo-actions button { background:#f1f6ff; }
+.upload-ui .camera-btn:hover:not(:disabled),.upload-ui .secondary:hover:not(:disabled) { background:#dae7fa; }
+.upload-ui #test-fields { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:0 0 18px; }
+.upload-ui .field { display:grid; gap:4px; min-width:0; margin:0; }
+.upload-ui .field label { color:var(--ink); font-weight:600; font-size:.85rem; }
+.upload-ui select { width:100%; min-height:44px; }
+.teacher-ui .worksheet-link:hover,.teacher-ui .question summary { background:#f4f7fd; }
+.teacher-ui .answer,.teacher-ui .ai-note,.teacher-ui .stage { background:#edf2f9; }
+.teacher-ui .answer.expected { background:#edf5ef; }
+.teacher-ui .status:not(.flagged,.approved),.teacher-ui .pill:not(.flag,.published) { background:var(--tint); color:var(--primary-dark); }
+.teacher-ui .open-review { display:inline-flex; align-items:center; margin-top:4px; border-radius:6px; padding:4px 9px; color:var(--primary-dark); background:var(--tint); }
+.teacher-ui #photos,.teacher-ui #marks { scroll-margin-top:65px; }
+@media (max-width:1100px) { .teacher-ui .layout { grid-template-columns:1fr; } .teacher-ui .photos { position:static; } }
+@media (max-width:800px) {
+  .ws-shell:not(.signed-out) { padding-left:0; }
+  .ws-host { display:none; }
+  .ws-mobile { display:flex; justify-content:space-between; align-items:center; position:sticky; top:0; z-index:3; min-height:54px; padding:6px 15px; background:var(--navy); color:white; }
+  .ws-menu { display:flex; align-items:center; gap:8px; min-height:40px; border:1px solid #617896; border-radius:7px; padding:6px 12px; color:white; background:transparent; cursor:pointer; }
+  .ws-shell .ws-drawer[open] { display:block; position:fixed; inset:0 auto 0 0; margin:0; width:min(296px,88vw); max-width:none; height:100dvh; max-height:100dvh; }
+  .ws-shell main { padding:22px 16px 40px; }
+  .ws-shell .page-title { padding-bottom:12px; margin-bottom:16px; }
+}
+@media (max-width:380px) { .upload-ui #test-fields { grid-template-columns:1fr; } }

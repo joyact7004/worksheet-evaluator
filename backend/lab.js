@@ -30,7 +30,8 @@ function button(title, click) {
 function signOut() {
   clearTimeout(poll); opened++; listVersion++; runId = null; state = null;
   token = ""; sessionStorage.removeItem("alc.lab.token");
-  $("desk").hidden = true; $("logout").hidden = true; $("login").hidden = false;
+  $("desk").hidden = true; $("stageNav").hidden = true; $("login").hidden = false;
+  document.querySelector(".ws-drawer[open]")?.close();document.body.classList.add("signed-out");
   releaseURLs();
 }
 async function api(path, options = {}) {
@@ -123,7 +124,7 @@ async function refresh(id = runId) {
 async function openCopy() {
   const ticket = ++opened; clearTimeout(poll); runId = null; state = null; pendingClick = null; busy = false;
   releaseURLs();
-  $("worksheet").hidden = true;
+  $("worksheet").hidden = $("stageNav").hidden = true;
   const copy = copies.find(x => x.submission_id === $("sub").value);
   if (!copy) return;
   const result = await api("/lab/api/open/" + copy.submission_id, {method:"POST"});
@@ -132,10 +133,10 @@ async function openCopy() {
   $("student").textContent = copy.student_name;
   $("subject").textContent = [copy.class_name, copy.subject, copy.worksheet_title].filter(Boolean).join(" · ");
   await refresh();
-  if (ticket === opened) $("worksheet").hidden = false;
+  if (ticket === opened) $("worksheet").hidden = $("stageNav").hidden = false;
 }
 async function loadCopies() {
-  const ticket = ++listVersion; opened++; clearTimeout(poll); runId = null; state = null; $("worksheet").hidden = true;
+  const ticket = ++listVersion; opened++; clearTimeout(poll); runId = null; state = null; $("worksheet").hidden = $("stageNav").hidden = true;
   const list = await api("/admin/submissions?date=" + $("date").value);
   if (ticket !== listVersion) return;
   copies = list.filter(x => x.status !== "UPLOADING");
@@ -145,10 +146,10 @@ async function loadCopies() {
 async function start() {
   config = await api("/lab/api/config");
   if (new URLSearchParams(location.search).get("view") === "school") {
-    location.replace("/lab/school");
+    location.replace("/lab/school"+location.hash);
     return;
   }
-  $("login").hidden = true; $("desk").hidden = false; $("logout").hidden = false;
+  $("login").hidden = true; $("desk").hidden = false; document.body.classList.remove("signed-out");
   $("connection").hidden = config.configured;
   $("connection").textContent = "Model calls need an OpenRouter key on the server. Saved rubrics and past attempts are available to inspect.";
   $("date").value = config.latest_upload_date || new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
@@ -296,7 +297,6 @@ $("loginForm").onsubmit=safe(async(e)=>{
   if(result.role!=="ADMIN")throw Error("Sign in with an administrator account.");
   token=result.access_token;sessionStorage.setItem("alc.lab.token",token);await start();
 });
-$("logout").onclick=safe(async()=>{try{await api("/auth/logout",{method:"POST"});}finally{signOut();}});
 $("date").onchange=safe(loadCopies);$("sub").onchange=safe(openCopy);
 $("model").onchange=()=>{modelChoice[stage]=$("model").value;};
 $("close").onclick=()=>$("viewer").close();

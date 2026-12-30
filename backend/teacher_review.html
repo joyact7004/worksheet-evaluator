@@ -16,13 +16,17 @@
   @media(max-width:880px){.layout{grid-template-columns:1fr}.photos{position:static}.stage{height:clamp(260px,48vh,520px)}.jump{display:flex;margin-bottom:12px}.bar,main{padding-left:14px;padding-right:14px}.card{padding:13px}}
   @media(max-width:420px){.intro{display:block}.intro .pill{margin-top:8px}.answers{grid-template-columns:1fr}.tools a{margin-left:0}.summary-meta .flag{font-size:.72rem}.question summary{padding:10px}}
 </style>
+<link rel="stylesheet" href="/lab/assets/workspace.css">
+<script defer src="/lab/assets/workspace.js"></script>
 </head>
-<body>
-<header class="top"><div class="bar"><span class="brand">ALC Learn</span><a href="/teacher">← Review queue</a></div></header>
+<body class="ws-shell teacher-ui">
+<aside class="ws-host" data-workspace-nav aria-label="Workspace navigation">
+  <nav id="jump" class="ws-nav" data-section-nav hidden aria-label="Review sections"><p class="ws-nav-label">Worksheet review</p><a href="#photos">Original photos</a><a href="#marks">Question marks</a></nav>
+</aside>
 <main>
+  <p class="eyebrow">Teaching / Review queue</p>
   <div class="intro"><div><h1 id="title">Worksheet review</h1><p id="metadata" class="meta"></p></div><span id="approval" class="pill" hidden></span></div>
   <p id="loading" role="status">Loading worksheet…</p>
-  <nav id="jump" class="jump" hidden aria-label="Review sections"><a href="#photos">Original photos</a><a href="#marks">Question marks</a></nav>
   <div id="review" class="layout" hidden>
     <section id="photos" class="card photos" aria-labelledby="photo-title">
       <div class="card-head"><h2 id="photo-title">Original photos</h2><span id="photo-count" class="muted"></span></div>
@@ -31,7 +35,7 @@
         <select id="page-select" aria-label="Worksheet page"></select>
         <button id="next" type="button" aria-label="Next page">›</button>
         <button id="rotate" type="button">Rotate</button>
-        <a id="original" target="_blank" rel="noopener noreferrer">Open full size ↗</a>
+        <a id="original" class="ws-action" target="_blank" rel="noopener noreferrer">Open full size ↗</a>
       </div>
       <div id="photo-stage" class="stage"><p id="photo-state" role="status"></p><img id="photo" alt="" hidden></div>
       <div id="photo-error" class="photo-error" hidden><span>The photo link may have expired.</span> <button id="reload-photos" type="button">Reload photos</button></div>
@@ -47,7 +51,7 @@
         <p id="publication-hint" class="muted publication-hint" hidden>Saving edits returns this report to review. Approve &amp; publish applies your edits to the published report.</p>
       </div>
       <div class="action-row">
-        <a id="report" class="report-link" target="_blank" rel="noopener" hidden>Open approved report ↗</a>
+        <a id="report" class="report-link ws-action" target="_blank" rel="noopener" hidden>Open approved report ↗</a>
         <button id="save" type="submit" disabled>Save changes</button>
         <button id="publish" class="primary" type="submit" disabled>Approve &amp; publish</button>
       </div>

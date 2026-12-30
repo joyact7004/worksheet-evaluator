@@ -243,7 +243,7 @@ def install_lab(app, database, storage, admin, worker):
 
     @app.get("/lab/assets/{asset}", include_in_schema=False)
     def assets(asset: str):
-        if asset not in ("lab.js", "lab.css"):
+        if asset not in ("lab.js", "lab.css", "workspace.css", "workspace.js"):
             raise HTTPException(404)
         return FileResponse(HERE / asset)
 

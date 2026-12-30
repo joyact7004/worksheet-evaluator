@@ -1,7 +1,13 @@
 "use strict";
 const teacherMode = location.pathname === "/teacher/tests";
 const $ = id => document.getElementById(id);
-let data, teachers, tab = "Courses", courseId = "", testId = "", viewEpoch = 0, cropURL;
+let data, teachers, courseId = "", testId = "", viewEpoch = 0, cropURL;
+const sections = {
+  courses:["Courses","Manage class, section and subject combinations.",courseForm],
+  teachers:["Teachers","Manage teacher accounts and their teaching assignments.",teacherAccounts],
+  students:["Student roster","View and enroll students by class and section.",roster],
+  "roll-review":["Roll review","Check worksheet headers and confirm student identities.",review]
+};
 
 function el(tag, text, cls) {
   const e = document.createElement(tag);
@@ -9,11 +15,11 @@ function el(tag, text, cls) {
   if (cls) e.className = cls;
   return e;
 }
-function message(value) { $("notice").textContent=value; $("notice").hidden=!value; }
+function message(value,error=false) { $("notice").textContent=value; $("notice").hidden=!value; $("notice").toggleAttribute("data-error",error); }
 function safe(fn) { return async event => {
   const target=event?.currentTarget;
   if(target?.tagName==="BUTTON")target.disabled=true;
-  try { await fn(); } catch(error){message(error.message);}
+  try { await fn(); } catch(error){message(error.message,true);}
   finally {if(target?.tagName==="BUTTON")target.disabled=false;}
 }; }
 const btn=(title,fn,primary=false)=>{
@@ -35,7 +41,7 @@ async function api(path,method="GET",payload,blob=false){
   if(!teacherMode)headers.Authorization="Bearer "+(sessionStorage.getItem("alc.lab.token")||"");
   if(payload!==undefined)headers["Content-Type"]="application/json";
   const response=await fetch(path,{method,headers,body:payload===undefined?undefined:JSON.stringify(payload),cache:"no-store"});
-  if(response.status===401){location.replace(teacherMode?"/?view=tests":"/lab?view=school");throw Error("Sign in to continue.");}
+  if(response.status===401){location.replace(teacherMode?"/?view=tests":"/lab?view=school"+location.hash);throw Error("Sign in to continue.");}
   if(!response.ok){
     const d=(await response.json().catch(()=>({}))).detail;
     throw Error(typeof d==="string"?d:Array.isArray(d)?d.map(i=>i.loc.slice(1).join(".")+" "+i.msg).join(" · "):"Request failed.");
@@ -43,26 +49,42 @@ async function api(path,method="GET",payload,blob=false){
   if(blob)return response.blob();
   return response.status===204?null:response.json();
 }
-function rows(list,callback,empty){
+function rows(list,callback,empty,selected){
   const wrap=el("div",undefined,"list");if(!list.length)wrap.append(el("p",empty,"note"));
-  for(const item of list)wrap.append(btn(item[1],()=>callback(item[0])));
+  for(const item of list){
+    const row=btn(item[1],async()=>{
+      await callback(item[0]);
+      for(const other of wrap.querySelectorAll("button"))other.setAttribute("aria-pressed",String(other===row));
+    });
+    row.setAttribute("aria-pressed",String(selected===item[0]));wrap.append(row);
+  }
   return wrap;
 }
 async function load(){
+  $("content").setAttribute("aria-busy","true");
   if(cropURL){URL.revokeObjectURL(cropURL);cropURL=null;}
   const epoch=++viewEpoch;
   if(teacherMode){
-    data=await api("/teacher/web/tests");if(epoch!==viewEpoch)return;
-    await teacherScreen();return;
+    const latest=await api("/teacher/web/tests");if(epoch!==viewEpoch)return;
+    data=latest;
+    await teacherScreen();$("content").setAttribute("aria-busy","false");return;
   }
-  [data,teachers]=await Promise.all([api("/admin/school"),api("/admin/teachers")]);
+  const latest=await Promise.all([api("/admin/school"),api("/admin/teachers")]);
   if(epoch!==viewEpoch)return;
-  $("tabs").replaceChildren(...["Courses","Teachers","Student roster","Roll review"].map(n=>{
-    const b=btn(n,async()=>{tab=n;message("");await load();});if(n===tab)b.setAttribute("aria-current","step");return b;
-  }));
-  if(tab==="Teachers")teacherAccounts();else if(tab==="Student roster")roster();
-  else if(tab==="Roll review")review();else courseForm();
+  [data,teachers]=latest;
+  renderSection();
+  $("content").setAttribute("aria-busy","false");
 }
+function renderSection(){
+  const key=location.hash.slice(1);
+  const [title,description,draw]=Object.hasOwn(sections,key)?sections[key]:sections.courses;
+  $("area").textContent="School management";$("title").textContent=title;$("section-info").textContent=description;
+  document.title=title+" · ALC Learn";draw();
+}
+window.addEventListener("hashchange",()=>{
+  if(teacherMode)return;
+  message("");safe(load)();
+});
 function courseForm(id){
   const c=courses().find(i=>i.id===id), g=input(c?.grade), s=input(c?.section), subject=input(c?.subject);
   const actions=group("row",btn(c?"Save combination":"Add combination",async()=>{
@@ -73,7 +95,7 @@ function courseForm(id){
     if(!confirm("Remove this combination from new test creation and uploads?"))return;
     await api("/admin/school/courses/"+c.id,"DELETE");message("Combination archived.");await load();
   }));
-  layout(panel("Class, section & subject",btn("New combination",()=>courseForm()),rows(courses().map(v=>[v.id,nameOf(v)]),courseForm,"Add the first class, section and subject.")),
+  layout(panel("Class, section & subject",btn("New combination",()=>courseForm()),rows(courses().map(v=>[v.id,nameOf(v)]),courseForm,"No course combinations yet.",id)),
     panel(c?"Edit combination":"Add a combination",field("Class",g),field("Section",s),field("Subject",subject),actions));
 }
 function teacherAccounts(id){
@@ -104,7 +126,7 @@ function teacherAccounts(id){
     if(!confirm("Remove this teacher's access and assignments?"))return;
     await api("/admin/teachers/"+t.id,"DELETE");message("Teacher removed.");await load();
   }));
-  layout(panel("Teachers",btn("New teacher",()=>teacherAccounts()),rows(teachers.map(v=>[v.id,v.name]),teacherAccounts,"No teachers yet.")),
+  layout(panel("Teacher directory",btn("New teacher",()=>teacherAccounts()),rows(teachers.map(v=>[v.id,v.name]),teacherAccounts,"No teachers yet.",id)),
     panel(t?"Edit teacher":"Create teacher",field("Name",name),field("Username",username),
       field(t?"New password (optional)":"Password",password),scope,actions));
 }
@@ -112,15 +134,28 @@ function roster(){
   const sections=distinct(courses().map(c=>[c.class_id,c.grade+" · "+c.section]));
   const select=dropdown(sections,"Choose a class and section",courseId);
   const list=el("div",undefined,"list"),name=input(),roll=input();
-  const draw=()=>{list.replaceChildren();for(const r of data.students.filter(r=>r.class_id===select.value))
-    list.append(el("p",r.roll+" · "+r.name));if(!list.children.length)list.append(el("p","No students in the selected section.","note"));};
+  roll.inputMode="numeric";roll.maxLength=12;
+  const enroll=btn("Add to section",async()=>{
+    await api("/admin/school/students","POST",{name:name.value,roll:roll.value.trim(),class_id:select.value});
+    message("Student enrolled.");await load();
+  },true);
+  const draw=()=>{
+    enroll.disabled=!select.value;
+    const students=data.students.filter(r=>r.class_id===select.value);
+    list.replaceChildren();
+    if(!students.length){
+      list.append(el("p",select.value?"No students in this section yet.":"Select a section to view its roster.","note"));
+      return;
+    }
+    const table=el("table",undefined,"roster-table"),head=table.createTHead().insertRow(),body=table.createTBody();
+    table.setAttribute("aria-label","Students in the selected section");
+    for(const title of ["Roll number","Student name"]){const th=el("th",title);th.scope="col";head.append(th);}
+    for(const student of students){const row=body.insertRow();row.insertCell().textContent=student.roll;row.insertCell().textContent=student.name;}
+    list.append(table);
+  };
   select.onchange=()=>{courseId=select.value;draw();};draw();
   layout(panel("Section roster",field("Class & section",select),list),panel("Add student",field("Student name",name),
-    field("Roll number (keep leading zeros)",roll),btn("Add to section",async()=>{
-      if(!select.value)throw Error("Select a section first.");
-      await api("/admin/school/students","POST",{name:name.value,roll:roll.value.trim(),class_id:select.value});
-      message("Student enrolled.");await load();
-    },true)));
+    field("Roll number (keep leading zeros)",roll),enroll));
 }
 function review(){
   const right=panel("First-page header",el("p","Choose a submission to inspect its header and section roster.","note"));
@@ -177,7 +212,8 @@ function rubricEditor(t){
   return {box:group("stack",field("Marking notes",notes),items,btn("Add question",()=>itemEditor(emptyItem()))),value};
 }
 async function teacherScreen(){
-  $("title").textContent="Tests & rubrics";$("back").href="/teacher";$("back").textContent="Teacher review queue";
+  $("area").textContent="Teaching";$("title").textContent="Tests & rubrics";document.title="Tests & rubrics · ALC Learn";
+  $("section-info").textContent="Prepare and publish answer keys for your assigned classes.";
   const cs=courses();
   if(!cs.some(c=>c.id===courseId))courseId=cs[0]?.id||"";
   const sel=dropdown(cs.map(c=>[c.id,nameOf(c)]),"Select an assigned class, section and subject",courseId);
@@ -185,7 +221,7 @@ async function teacherScreen(){
   const title=input();
   const left=panel("Assigned tests",field("Class · section · subject",sel),
     rows(data.tests.filter(t=>t.course_id===courseId).map(t=>[t.id,t.title+(t.published_key?" · Published":" · Draft")]),
-      async id=>{testId=id;await teacherScreen();},"No tests for this assignment."),
+      async id=>{testId=id;await teacherScreen();},"No tests for this assignment.",testId),
     field("New test title",title),btn("Create test",async()=>{
       if(!sel.value||!title.value.trim())throw Error("Choose an assignment and enter a test title.");
       testId=(await api("/teacher/web/tests","POST",{course_id:sel.value,title:title.value})).id;
@@ -203,7 +239,7 @@ async function teacherScreen(){
       message(result.reused?"PDF attached. Existing rubric loaded for review.":"PDF attached. Generate or enter the rubric.");await load();
     }));
   if(!t.pdf_sha)return;
-  const link=el("a","View original PDF");link.href=base+"/pdf";link.target="_blank";link.rel="noopener";
+  const link=el("a","View original PDF","ws-action");link.href=base+"/pdf";link.target="_blank";link.rel="noopener";
   right.append(link,btn("Generate rubric with GPT-6 Luna",async()=>{
     message("Reading the answer-key pages…");
     try{await api(base+"/parse","POST",{revision:t.revision});message("Generated rubric ready for review.");}
