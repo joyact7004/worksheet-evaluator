@@ -2,6 +2,7 @@
 const teacherMode = location.pathname === "/teacher/tests";
 const $ = id => document.getElementById(id);
 let data, teachers, courseId = "", testId = "", viewEpoch = 0, cropURL;
+const rubricModelByTest = new Map();
 const sections = {
   courses:["Courses","Manage class, section and subject combinations.",courseForm],
   teachers:["Teachers","Manage teacher accounts and their teaching assignments.",teacherAccounts],
@@ -256,10 +257,20 @@ async function teacherScreen(){
     }));
   if(!t.pdf_sha)return;
   const link=el("a","View original PDF","ws-action");link.href=base+"/pdf";link.target="_blank";link.rel="noopener";
-  right.append(link,btn("Generate rubric with GPT-6 Luna",async()=>{
-    message("Reading the answer-key pages…");
-    try{await api(base+"/parse","POST",{revision:t.revision});message("Generated rubric ready for review.");}
-    finally{await load();}
+  const model=el("select");
+  for(const [value,name] of Object.entries(data.models))model.add(new Option(name,value));
+  model.value=rubricModelByTest.get(id)||data.default_model;
+  model.onchange=()=>rubricModelByTest.set(id,model.value);
+  right.append(link,field("Rubric model",model));
+  if(t.rubric)right.append(el("p","Generating again replaces the current draft. Publish a version you want to keep first.","note"));
+  right.append(btn("Generate rubric",async()=>{
+    const selected=model.value,name=data.models[selected];
+    model.disabled=true;
+    message("Reading the answer key with "+name+"…");
+    try{
+      await api(base+"/parse","POST",{revision:t.revision,model:selected});
+      message("Rubric generated with "+name+". Ready for review.");
+    }finally{model.disabled=false;await load();}
   }));
   const editor=rubricEditor(t);right.append(editor.box);
   const save=async publish=>{

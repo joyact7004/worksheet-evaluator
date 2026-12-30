@@ -24,6 +24,7 @@ from .security import now
 
 
 HERE = Path(__file__).parent
+DEFAULT_RUBRIC_MODEL = "openai/gpt-6-luna"
 COURSES = """SELECT c.id,c.class_id,c.subject,c.active,s.grade,s.section,s.center_id
              FROM school_courses c JOIN school_sections s ON s.class_id=c.class_id"""
 TEACHES = """EXISTS (SELECT 1 FROM teacher_class_subjects m WHERE m.class_id=c.class_id
@@ -72,6 +73,10 @@ class NewTest(StrictModel):
 
 class Revision(StrictModel):
     revision: int = Field(ge=0)
+
+
+class RubricGeneration(Revision):
+    model: str = DEFAULT_RUBRIC_MODEL
 
 
 class KeyPDF(Revision):
@@ -357,7 +362,7 @@ def install_school(app, database, storage, admin, teacher, writer):
             tests=[dict(r) for r in conn.execute("""SELECT t.id,t.title,t.course_id,t.published_key FROM school_tests t
                 JOIN school_courses c ON c.id=t.course_id JOIN school_sections s ON s.class_id=c.class_id
                 WHERE c.active=1 AND s.center_id=? AND """+TEACHES+" ORDER BY t.created_at DESC",args)]
-        return {"courses":courses,"tests":tests}
+        return {"courses":courses,"tests":tests,"models":engine.MODELS,"default_model":DEFAULT_RUBRIC_MODEL}
 
     @app.post("/teacher/web/tests",status_code=201)
     def create_test(body: NewTest,user=Depends(writer)):
@@ -419,14 +424,17 @@ def install_school(app, database, storage, admin, teacher, writer):
         return Response(engine.read_object(storage,source["object_key"]),media_type="application/pdf",headers={"Cache-Control":"no-store"})
 
     @app.post("/teacher/web/tests/{tid}/parse")
-    def parse(tid: str,body: Revision,user=Depends(writer)):
+    def parse(tid: str,body: RubricGeneration,user=Depends(writer)):
+        model = body.model
+        if model not in engine.MODELS:
+            raise HTTPException(422,"Choose a rubric model from the available list.")
         if not os.getenv("OPENROUTER_API_KEY"):
             raise HTTPException(503,"Configure the server's OpenRouter key or enter the rubric manually.")
         try:
             fx = rubric_metrics.exchange_rate()
         except ValueError as exc:
             raise HTTPException(503,"Configure a valid INR conversion rate.") from exc
-        event_id, model = uuid4().hex, "openai/gpt-6-luna"
+        event_id = uuid4().hex
         with database.connect(write=True) as conn:
             test=teacher_test(conn,tid,user,body.revision)
             source=found(conn.execute("SELECT * FROM lab_sources WHERE center_id=? AND sha=?",

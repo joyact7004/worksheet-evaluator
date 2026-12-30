@@ -13,6 +13,7 @@ from PIL import Image
 
 import api_batch_runner as runner
 import test_lab
+from backend import lab_engine
 from backend.school import read_roll
 from test_backend import AI
 
@@ -215,6 +216,26 @@ class SchoolTests(unittest.TestCase):
             for sid,student in [(before,old),(manually,replacement)]:
                 self.assertEqual(conn.execute("SELECT student_id FROM submissions WHERE id=?",(sid,)).fetchone()["student_id"], student)
 
+    def test_teacher_can_generate_with_each_lab_model(self):
+        self.publish()
+        menu = self.req("GET", "/teacher/web/tests")
+        self.assertEqual(menu["models"], lab_engine.MODELS)
+        self.assertEqual(menu["default_model"], "openai/gpt-6-luna")
+        result = {"choices": [{"message": {"content": json.dumps(self.fixture.key)}}]}
+        with patch("backend.lab_engine.call_openrouter", return_value=result) as provider:
+            revision = 2
+            self.req("POST", self.base + "/parse", {"revision": revision, "model": "unlisted"}, 422)
+            provider.assert_not_called()
+            for model in menu["models"]:
+                with self.subTest(model=model):
+                    self.req("POST", self.base + "/parse", {"revision": revision, "model": model})
+                    used_model, prompt, pages = provider.call_args.args
+                    self.assertEqual(used_model, model)
+                    self.assertEqual(prompt, lab_engine.stage_prompt("rubric"))
+                    self.assertTrue(pages)
+                    revision += 2
+            self.assertEqual(provider.call_count, len(menu["models"]))
+
     def test_teacher_metering_survives_edits_reuse_and_export(self):
         from backend.rubric_metrics import setup_section
         self.publish()
@@ -223,7 +244,7 @@ class SchoolTests(unittest.TestCase):
         bad = {**good, "usage":{"cost":0.003}, "choices":[{"finish_reason":"length"}]}
         with patch.dict(os.environ,LAB_INR_PER_USD="100"), patch("backend.lab_engine.call_openrouter",side_effect=[bad,good]):
             self.req("POST",self.base+"/parse",{"revision":2},502)
-            self.req("POST",self.base+"/parse",{"revision":3})
+            self.req("POST",self.base+"/parse",{"revision":3,"model":"google/gemini-3.8-flash"})
         self.req("PUT",self.base+"/draft",{"revision":5,"rubric":self.fixture.key})
         key = self.req("POST",self.base+"/publish",{"revision":6})["key_version"]
         sid = self.submit(key)
@@ -232,10 +253,13 @@ class SchoolTests(unittest.TestCase):
         setup=self.req("GET",endpoint)["teacher_setup"]
         self.assertFalse(setup["history_unknown"])
         self.assertEqual({e["status"] for e in setup["events"]},{"done","failed"})
+        self.assertEqual({e["status"]:e["model"] for e in setup["events"]},
+                         {"failed":"openai/gpt-6-luna","done":"google/gemini-3.8-flash"})
         self.assertTrue(all(e["elapsed"]>=e["provider_seconds"]>=0 for e in setup["events"]))
         report=self.client.get(endpoint+"/benchmark.html",headers=self.admin)
         self.assertEqual(report.status_code,200)
         self.assertIn("₹1.5000", report.text)
+        self.assertIn("google/gemini-3.8-flash", report.text)
         self.assertIn("0 attempts",report.text)
         self.assertEqual(self.client.get(endpoint+"/benchmark.html",headers={"Authorization":"Bearer outside"}).status_code,404)
         with self.app.state.database.connect() as c:
