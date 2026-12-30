@@ -21,7 +21,7 @@ class StartTrial(BaseModel):
     request_id: UUID
     revision: int
     stage: str
-    model: str
+    model: str = Field(json_schema_extra={"enum": [*engine.MODELS, "Local roll OCR"]})
 
 
 class Reviewed(BaseModel):

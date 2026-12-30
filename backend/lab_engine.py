@@ -27,6 +27,7 @@ MODELS = {
     "google/gemini-3.8-flash": "Gemini 3.8 Flash",
     "qwen/qwen3.8-flash": "Qwen 3.8 Flash",
     "moonshotai/kimi-k3": "Kimi K3",
+    "moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro",
     "qwen/qwen3.7-flash": "Qwen 3.7 Flash",
 }
 STAGES = ("identify", "rubric", "transcribe", "grade")

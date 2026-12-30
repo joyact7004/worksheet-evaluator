@@ -78,7 +78,7 @@ def public_attempt(row):
 class RunStep(BaseModel):
     request_id: UUID
     stage: str
-    model: str
+    model: str = Field(json_schema_extra={"enum": list(engine.MODELS)})
     revision: int
 
 
