@@ -496,11 +496,13 @@ class AdminPage(QWidget):
         worksheets = data.get("worksheets", [])
         keys = self.app.registry["worksheets"]
         ready = {w["worksheet_id"] for w in worksheets
-                 if w["worksheet_id"] in keys and Path(keys[w["worksheet_id"]]).is_file()}
+                 if w["worksheet_id"].startswith("school-") or
+                 (w["worksheet_id"] in keys and Path(keys[w["worksheet_id"]]).is_file())}
         self.pending.setText(str(data.get("pending_count", 0)))
         self.unique.setText(str(data.get("unique_worksheets", 0)))
         self.available.setText(f"{len(ready)}/{data['unique_worksheets']}" if data.get("unique_worksheets") else "—")
         rows(self.preview, [(w["worksheet_id"], [w["worksheet_title"], w["pending_count"],
+                                                "Published test key" if w["worksheet_id"].startswith("school-") else
                                                 Path(keys[w["worksheet_id"]]).name if w["worksheet_id"] in ready else
                                                 "Identify at run" if w["worksheet_id"] == "UNIDENTIFIED" else "Missing PDF"])
                             for w in worksheets])

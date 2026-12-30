@@ -33,8 +33,12 @@ dialog{width:min(94vw,650px);max-height:94dvh;border:1px solid var(--border);bor
 <section id="capture" aria-labelledby="capture-title">
  <div class="heading"><h1 id="capture-title" tabindex="-1">Scan your worksheet</h1><p>Take a clear photo of each page of your completed work.</p></div>
  <input id="images" type="file" accept="image/*" capture="environment" hidden>
+ <div id="test-fields" hidden><div class="field"><label for="grade">Class</label><select id="grade"></select></div>
+ <div class="field"><label for="section">Section</label><select id="section"></select></div>
+ <div class="field"><label for="subject">Subject</label><select id="subject"></select></div>
+ <div class="field"><label for="test">Test</label><select id="test"></select></div></div>
  <div id="capture-hero" class="capture-hero"><div class="scan-visual" aria-hidden="true"><div class="scan-frame"></div><div class="paper"></div><div class="scan-line"></div></div><h2>Ready to capture?</h2><p id="capture-help">Scan all pages of your worksheet</p><button id="scan" type="button" class="btn camera-btn"><span class="camera-icon" aria-hidden="true"></span><span id="scan-label">Scan page 1</span></button></div>
- <div class="tip"><span class="tip-mark" aria-hidden="true">i</span><p>Make sure your name, class and section are written on the worksheet and legible in the photo.</p></div>
+ <div class="tip"><span class="tip-mark" aria-hidden="true">i</span><p id="identity-help">Make sure your name, class and section are written on the worksheet and legible in the photo.</p></div>
  <div id="preview-area" hidden><div class="preview-header"><h2>Your photos</h2><span id="photo-count" class="count"></span></div><div id="preview" class="preview"></div></div>
  <div id="progress-area" class="progress-area" hidden><div class="progress-top"><span id="progress-text">Preparing photos…</span><span id="progress-value"></span></div><div id="progress-track" class="progress-track" role="progressbar" aria-label="Worksheet upload" aria-valuemin="0" aria-valuemax="100"><div id="progress-fill" class="progress-fill indeterminate"></div></div></div>
  <div class="actions"><button id="submit" type="button" class="btn primary" disabled>Submit worksheet <span class="arrow" aria-hidden="true">↑</span></button></div>
@@ -49,6 +53,22 @@ dialog{width:min(94vw,650px);max-height:94dvh;border:1px solid var(--border);bor
 const $ = id => document.getElementById(id);
 let center = new URLSearchParams(location.search).get('center');
 let photos = [], replaceIndex = null, centerReady = false, uploading = false;
+let managed=false,tests=[];
+const fields=['grade','section','subject','test'];
+function choices(start=0){
+  let subset=tests;
+  fields.forEach((id,i)=>{
+    const key=id==='test'?'id':id;
+    if(i>=start){
+      const values=new Map(subset.map(t=>[t[key],id==='test'?t.title:t[key]]));
+      $(id).replaceChildren(new Option('Select '+(id==='grade'?'class':id),''),...Array.from(values,([v,n])=>new Option(n,v)));
+    }
+    $(id).disabled=uploading||!subset.length;
+    subset=subset.filter(t=>t[key]===$(id).value);
+  });
+  updateSubmit();
+}
+fields.forEach((id,i)=>$(id).onchange=()=>choices(i+1));
 const message = (text, error = false) => { $('message').textContent = text; $('message').className = error ? 'message error' : 'message'; };
 function setStep(step) {
   ['capture','success'].forEach((id,index) => $(id).hidden = index + 1 !== step);
@@ -56,7 +76,7 @@ function setStep(step) {
   const title=$(['capture-title','success-title'][step-1]); title.focus({preventScroll:true}); window.scrollTo({top:0,behavior:'instant'});
 }
 function updateSubmit() {
-  $('submit').disabled = uploading || !centerReady || !photos.length;
+  $('submit').disabled = uploading || !centerReady || !photos.length || (managed&&!$('test').value);
   $('scan').disabled = uploading || !centerReady;
   $('preview').querySelectorAll('button').forEach(button => button.disabled = uploading);
 }
@@ -70,8 +90,13 @@ async function init() {
       const error=await response.json().catch(()=>({}));
       throw Error(typeof error.detail==='string'?error.detail:'Could not connect. Check your connection and try again.');
     }
-    center=(await response.json()).center_id; centerReady=true;
-    message(''); renderPhotos();
+    center=(await response.json()).center_id;
+    const catalog=await fetch('/public/tests?center_id='+encodeURIComponent(center));
+    if(!catalog.ok)throw Error('Could not load published tests.');
+    ({managed,tests}=await catalog.json());centerReady=true;
+    $('test-fields').hidden=!managed;
+    if(managed)$('identity-help').textContent='Write “Roll No:” followed by your roll number at the top of page one. Keep leading zeros and include the full header in the photo.';
+    choices();message(managed&&!tests.length?'Your center has no published tests yet. Ask your teacher to publish the test.':'');renderPhotos();
   } catch(error) { $('retry-center').hidden=false; message(error.message,true); }
 }
 function readFile(file) { return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=()=>reject(Error('Could not read a photo. Please retake it.'));reader.readAsDataURL(file);}); }
@@ -107,7 +132,8 @@ function upload(payload) {
     xhr.upload.onprogress=e=>{if(e.lengthComputable) setProgress(Math.min(99,Math.round(e.loaded/e.total*100)),'Uploading photos…');};
     xhr.upload.onload=()=>setProgress(null,'Saving your worksheet…');
     xhr.onload=()=>{let result;try{result=JSON.parse(xhr.responseText);}catch {reject(Error('Could not read the upload response. Please try again.'));return;}
-      if(xhr.status>=200&&xhr.status<300) resolve(result);else reject(Error(typeof result.detail==='string'?result.detail:'Upload failed. Please check your photos and try again.'));};
+      if(xhr.status>=200&&xhr.status<300) resolve(result);
+      else reject(Object.assign(Error(typeof result.detail==='string'?result.detail:'Upload failed. Please check your photos and try again.'),{status:xhr.status}));};
     xhr.onerror=()=>reject(Error('Connection lost. Check your internet or Wi-Fi and try again.'));
     xhr.ontimeout=()=>reject(Error('The upload took too long. Please check your connection and try again.'));
     xhr.send(JSON.stringify(payload));
@@ -123,17 +149,23 @@ $('images').onchange=()=>{ const file=$('images').files[0]; $('images').value=''
 };
 $('retry-center').onclick=init;
 $('submit').onclick=async()=>{
-  if(uploading||!centerReady||!photos.length) return;
-  uploading=true;updateSubmit();message('');setProgress(null,'Preparing photos…');
+  if($('submit').disabled) return;
+  const selected=tests.find(t=>t.id===$('test').value);
+  uploading=true;choices(fields.length);message('');setProgress(null,'Preparing photos…');
   try {
     const count=photos.length;
     const pages=[];
     for(const photo of photos) pages.push({content_type:photo.file.type,data:await readFile(photo.file)});
-    await upload({center_id:center,pages});
+    await upload({center_id:center,pages,...(managed?{test_id:selected.id,class_id:selected.class_id,key_version:selected.key_version}:{})});
     setProgress(100,'Upload complete');$('success-details').textContent=count+(count===1?' page submitted':' pages submitted');
     photos.forEach(p=>URL.revokeObjectURL(p.url));photos=[];renderPhotos();setStep(2);
-  } catch(error) { message(error.message,true); }
-  finally { uploading=false;$('progress-area').hidden=true;updateSubmit(); }
+  } catch(error) {
+    if(error.status===409 || (managed && error.status===404)) {
+      await init();
+      if(centerReady)message('The test list changed. Choose the test again. Your photos are ready.',true);
+    } else message(error.message,true);
+  }
+  finally { uploading=false;$('progress-area').hidden=true;choices(fields.length); }
 };
 $('again').onclick=()=>{renderPhotos();setStep(1);message('');};
 renderPhotos();init();

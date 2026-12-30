@@ -1,4 +1,5 @@
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QLineEdit, QListWidget, QMessageBox, QTabWidget
 from backend.models import clean_username
 from .widgets import button, card, label, table, rows, selected
@@ -15,6 +16,10 @@ class ManagementPage(QWidget):
         layout.setSpacing(12)
         layout.addWidget(label('Classes & teachers', 'title'))
         layout.addWidget(label('Create class sections and assign teachers to the subjects they review.', 'muted'))
+        school = button('Manage test courses, student rolls and identity review')
+        school.clicked.connect(lambda: QDesktopServices.openUrl(
+            QUrl(str(self.app.client.http.base_url).rstrip('/') + '/lab/school')))
+        layout.addWidget(school)
         tabs = QTabWidget()
         layout.addWidget(tabs)
         classroom = QWidget()

@@ -47,7 +47,7 @@
         body: JSON.stringify({username: form.elements.username.value.trim(), password: form.elements.password.value})
       });
       if (response.ok) {
-        location.replace('/teacher');
+        location.replace(new URLSearchParams(location.search).get('view') === 'tests' ? '/teacher/tests' : '/teacher');
         return;
       }
       if (response.status === 401) error.textContent = 'Check your username and password, then try again.';

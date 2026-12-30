@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from . import lab_engine as engine
+from . import school
 from .models import ParsedKey
 from .security import now
 
@@ -38,8 +39,12 @@ def registry(conn, center):
     rows = conn.execute("""SELECT k.id,k.pdf_sha256,k.parser_version,k.key_hash,k.key_json FROM parsed_keys k
         WHERE EXISTS (SELECT 1 FROM evaluations e JOIN submissions s ON s.id=e.submission_id
                       WHERE e.parsed_key_id=k.id AND s.center_id=?)
-           OR EXISTS (SELECT 1 FROM lab_sources l WHERE l.sha=k.pdf_sha256 AND l.center_id=?)
-        ORDER BY k.created_at DESC""", (center, center)).fetchall()
+           OR (substr(k.worksheet_id,1,7)<>'school-' AND EXISTS (SELECT 1 FROM lab_sources l WHERE l.sha=k.pdf_sha256 AND l.center_id=?))
+           OR EXISTS (SELECT 1 FROM school_test_versions v JOIN school_tests t ON t.id=v.test_id
+                      JOIN school_courses c ON c.id=t.course_id JOIN school_sections s ON s.class_id=c.class_id
+                      WHERE v.key_id=k.id AND s.center_id=?)
+        ORDER BY CASE WHEN substr(k.worksheet_id,1,7)='school-' THEN 1 ELSE 0 END,
+                 k.created_at DESC""", (center, center, center)).fetchall()
     for r in rows:
         src = sources.setdefault(r["pdf_sha256"], {"sha": r["pdf_sha256"], "title": "", "page_count": 0,
                                                    "versions": []})
@@ -255,9 +260,11 @@ def install_lab(app, database, storage, admin, worker):
         with database.connect(write=True) as conn:
             row_or_404(conn.execute("SELECT id FROM submissions WHERE id=? AND center_id=? AND status<>'UPLOADING'",
                                     (submission_id, user["center_id"])).fetchone())
-            conn.execute("""INSERT INTO lab_runs(id,center_id,user_id,submission_id) VALUES(?,?,?,?)
+            pinned=school.pinned_copy(conn,submission_id)
+            selection={"source":pinned["pdf_sha256"],"rubric":"registered:"+pinned["key_id"]} if pinned else {}
+            conn.execute("""INSERT INTO lab_runs(id,center_id,user_id,submission_id,selection) VALUES(?,?,?,?,?)
                             ON CONFLICT(user_id,submission_id) DO NOTHING""",
-                         (uuid4().hex, user["center_id"], user["id"], submission_id))
+                         (uuid4().hex, user["center_id"], user["id"], submission_id,engine.encoded(selection)))
             return dict(conn.execute("SELECT id FROM lab_runs WHERE user_id=? AND submission_id=?",
                                      (user["id"], submission_id)).fetchone())
 
@@ -276,7 +283,9 @@ def install_lab(app, database, storage, admin, worker):
                     (user["center_id"], source["sha"])).fetchall()]
             attempts = [public_attempt(r) for r in conn.execute(
                 "SELECT * FROM lab_attempts WHERE run_id=? ORDER BY created_at,id", (rid,)).fetchall()]
-            return {"id": rid, "selection": sel, "revision": run["revision"], "catalog": list(catalog.values()),
+            pinned=school.pinned_copy(conn,run["submission_id"])
+            managed={k:pinned[k] for k in ("identity_state","detected_roll","reason","key_id")} if pinned else None
+            return {"id": rid, "selection": sel, "school":managed,"revision": run["revision"], "catalog": list(catalog.values()),
                     "variants": variants, "attempts": attempts, "page_count": len(pages_for(conn, run))}
 
     @app.get("/lab/api/runs/{rid}/image/{page}")
@@ -287,6 +296,28 @@ def install_lab(app, database, storage, admin, worker):
                 raise HTTPException(404)
         return Response(engine.image_bytes(engine.read_object(storage, pages[page-1]), crop=crop),
                         media_type="image/jpeg", headers=NO_STORE)
+
+    @app.post("/lab/api/runs/{rid}/roll")
+    def local_roll(rid: str,user=Depends(admin)):
+        with database.connect() as conn:
+            run=run_row(conn,rid,user)
+        start=time.perf_counter()
+        result=school.resolve_identity(database,storage,run["submission_id"],user)
+        with database.connect(write=True) as conn:
+            run=run_row(conn,rid,user,lock=True)
+            pinned=school.pinned_copy(conn,run["submission_id"])
+            student=conn.execute("""SELECT u.name,s.worksheet_title FROM submissions s JOIN users u ON u.id=s.student_id
+                                    WHERE s.id=?""",(run["submission_id"],)).fetchone()
+            result.update(student_name=student["name"],test=student["worksheet_title"],matching_pdf_hashes=[pinned["pdf_sha256"]])
+            success=result["identity_state"] in ("matched","confirmed")
+            marker="roll:"+result["identity_state"]+":"+(result["detected_roll"] or "")
+            conn.execute("""INSERT INTO lab_attempts(id,run_id,request_id,stage,model,input_json,status,created_at,
+                         elapsed,fx,usage_json,output_json,error) VALUES(?,?,?,'identify','Local roll OCR',?,?,?,?,1,?,?,?)
+                         ON CONFLICT(run_id,request_id) DO NOTHING""",(uuid4().hex,rid,marker,
+                         engine.encoded({"crop_percent":engine.CROP_PERCENT,"page_count":1}),"done" if success else "failed",
+                         now(),time.perf_counter()-start,engine.encoded({"cost":0,"total_tokens":0}),
+                         engine.encoded(result),None if success else result["reason"]))
+        return result
 
     @app.post("/lab/api/sources")
     async def upload_source(request: Request, title: str, expected_sha: str = "", user=Depends(admin)):
@@ -363,6 +394,10 @@ def install_lab(app, database, storage, admin, worker):
             if body.revision != run["revision"]:
                 raise HTTPException(409, "Selection changed. Refresh and try again.")
             sel = json.loads(run["selection"])
+            pinned=school.pinned_copy(conn,run["submission_id"])
+            if pinned and ((body.stage=="source" and body.ref!=pinned["pdf_sha256"]) or
+                           (body.stage=="rubric" and body.ref!="registered:"+pinned["key_id"])):
+                raise HTTPException(409,"This test uses the rubric published at upload.")
             if body.stage == "source":
                 if body.ref not in registry(conn, user["center_id"]):
                     raise HTTPException(404, "Unknown source.")
@@ -412,6 +447,11 @@ def install_lab(app, database, storage, admin, worker):
             if run["revision"] != body.revision:
                 raise HTTPException(409, "Selection changed. Refresh before running.")
             ctx = build_input(conn, run, body.stage)
+            pinned=school.pinned_copy(conn,run["submission_id"])
+            if pinned and body.stage=="identify":
+                raise HTTPException(409,"Use local roll recognition for a published test.")
+            if pinned and body.stage in ("transcribe","grade") and pinned["identity_state"] not in ("confirmed","matched"):
+                raise HTTPException(409,"Resolve this student's roll number before evaluating.")
             if not os.getenv("OPENROUTER_API_KEY"):
                 raise HTTPException(503, "Configure OPENROUTER_API_KEY on the service to run models.")
             fx = float(os.getenv("LAB_INR_PER_USD", "92.31"))

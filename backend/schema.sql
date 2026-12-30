@@ -221,3 +221,32 @@ CREATE TABLE IF NOT EXISTS lab_attempts (
 );
 CREATE INDEX IF NOT EXISTS lab_queue_idx ON lab_attempts(status, created_at);
 CREATE INDEX IF NOT EXISTS lab_rubric_idx ON lab_attempts(source_sha, stage, status);
+
+CREATE TABLE IF NOT EXISTS school_sections (
+    class_id TEXT PRIMARY KEY REFERENCES classes(id), center_id TEXT NOT NULL REFERENCES centers(id),
+    grade TEXT NOT NULL, section TEXT NOT NULL, grade_key TEXT NOT NULL, section_key TEXT NOT NULL,
+    UNIQUE(center_id,grade_key,section_key)
+);
+CREATE TABLE IF NOT EXISTS school_courses (
+    id TEXT PRIMARY KEY, class_id TEXT NOT NULL REFERENCES school_sections(class_id),
+    subject TEXT NOT NULL, subject_key TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(class_id,subject_key)
+);
+CREATE TABLE IF NOT EXISTS school_roster (
+    student_id TEXT PRIMARY KEY REFERENCES users(id), class_id TEXT NOT NULL REFERENCES school_sections(class_id),
+    roll TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, UNIQUE(class_id,roll)
+);
+CREATE TABLE IF NOT EXISTS school_tests (
+    id TEXT PRIMARY KEY, course_id TEXT NOT NULL REFERENCES school_courses(id), title TEXT NOT NULL,
+    owner_id TEXT NOT NULL REFERENCES users(id), pdf_sha TEXT, draft_json TEXT, revision INTEGER NOT NULL DEFAULT 0,
+    parse_started TEXT, published_key TEXT REFERENCES parsed_keys(id), created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS school_copies (
+    submission_id TEXT PRIMARY KEY REFERENCES submissions(id), test_id TEXT NOT NULL REFERENCES school_tests(id),
+    key_id TEXT NOT NULL REFERENCES parsed_keys(id), roster_json TEXT NOT NULL, identity_state TEXT NOT NULL,
+    detected_roll TEXT, reason TEXT, resolved_by TEXT, resolved_at TEXT
+);
+CREATE TABLE IF NOT EXISTS school_test_versions (
+    key_id TEXT PRIMARY KEY REFERENCES parsed_keys(id), test_id TEXT NOT NULL REFERENCES school_tests(id),
+    published_by TEXT NOT NULL REFERENCES users(id), published_at TEXT NOT NULL
+);

@@ -78,6 +78,10 @@ const rupees = n => n == null ? "Unavailable" : "₹" + n.toLocaleString("en-IN"
 function metricCost(a) { return a.usage?.cost == null ? null : a.usage.cost * a.fx; }
 function resultView(output) {
   const box = node("div");
+  if(output.identity_state){
+    box.append(node("p",output.test),node("p",[output.identity_state,output.detected_roll,output.student_name].filter(Boolean).join(" · ")));
+    return box;
+  }
   if (typeof output === "string") { box.append(node("pre", output, "out")); return box; }
   if (output.heading) {
     const h = output.heading;
@@ -140,6 +144,10 @@ async function loadCopies() {
 }
 async function start() {
   config = await api("/lab/api/config");
+  if (new URLSearchParams(location.search).get("view") === "school") {
+    location.replace("/lab/school");
+    return;
+  }
   $("login").hidden = true; $("desk").hidden = false; $("logout").hidden = false;
   $("connection").hidden = config.configured;
   $("connection").textContent = "Model calls need an OpenRouter key on the server. Saved rubrics and past attempts are available to inspect.";
@@ -214,6 +222,10 @@ function renderInput() {
     box.append(img); safe(()=>attachBlob(img,url(1)))();
     if(crop)box.append(node("p",state.catalog.length+" answer-key sources available for matching.","hint"),
       button("Manage answer-key sources",()=>{stage="rubric";render();}));
+  } else if(stage==="rubric" && state.school){
+    box.append(node("p","Teacher-published rubric pinned at upload.","hint"),
+      button("Inspect published rubric",async()=>show("Published rubric",resultView(await api(base()+"/rubric?ref="+encodeURIComponent(state.selection.rubric))))),
+      button("Use published rubric & continue",()=>choose("rubric",state.selection.rubric,"transcribe")));
   } else if(stage==="rubric") addSourceUI(box);
   else {
     const src=currentSource(), s=state.selection;
@@ -235,9 +247,18 @@ function render(){
   }));
   $("stageTitle").textContent=names[stage];renderInput();
   options($("model"),Object.entries(config.models),modelChoice[stage]);
+  const localRoll=Boolean(state.school && stage==="identify");
+  if(localRoll)options($("model"),[["local","Local OCR · section roster"]]);
+  $("model").disabled=localRoll;
   $("run").disabled = busy || !config.configured || (stage==="rubric" && !currentSource()?.page_count) ||
     (stage==="grade" && !(selected.rubric && selected.transcribe));
   $("runHint").textContent = "Runs only "+names[stage].toLowerCase()+". Choose another model here to compare the same inputs.";
+  if(localRoll){
+    $("run").disabled=busy;
+    $("runHint").textContent="The selected test supplies the key. Only the roll number is read, at ₹0 model cost.";
+  }else if(state.school && ["grade","transcribe"].includes(stage) && !["matched","confirmed"].includes(state.school.identity_state)){
+    $("run").disabled=true;$("runHint").textContent="Identify the student or confirm the roll in Class & teacher management.";
+  }
   $("pinned").textContent = selected[stage]?"An output is selected for this stage.":"";
   $("compCount").textContent=here.length+" attempt"+(here.length===1?"":"s");
   const cards=here.slice().reverse().map(a=>{
@@ -254,6 +275,10 @@ function render(){
       attempt:a.id,model:a.model,provider:a.provider,inputs:a.input,source_pdf_sha256:a.source_sha,
       generation_id:a.generation_id,usage:a.usage,output:a.output,raw_output:a.raw_output,error:a.error},null,2)))));
     if(a.status==="done"){
+      if (stage==="rubric" && state.school) {
+        card.append(node("p","Comparison only. Grading uses the teacher’s published rubric.","hint"));
+        return card;
+      }
       const next=stages[stages.indexOf(stage)+1];
       const valid=stage!=="rubric"||a.source_sha===selected.source;
       const sameGrade=stage!=="grade"||(a.input.rubric_ref===selected.rubric && a.input.transcript_ref===selected.transcribe);
@@ -281,7 +306,8 @@ $("run").onclick=safe(async()=>{
   const id=runId, signature=[id,stage,$("model").value,state.revision].join("|");
   if(pendingClick?.signature!==signature)pendingClick={signature,key:crypto.randomUUID()};
   try{
-    await api(base()+"/attempts",{method:"POST",json:{stage,model:$("model").value,revision:state.revision,request_id:pendingClick.key}});
+    if(state.school && stage==="identify")await api(base()+"/roll",{method:"POST"});
+    else await api(base()+"/attempts",{method:"POST",json:{stage,model:$("model").value,revision:state.revision,request_id:pendingClick.key}});
     pendingClick=null;
   }finally{
     busy=false;if(id===runId)await refresh(id);

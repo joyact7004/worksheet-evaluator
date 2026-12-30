@@ -26,7 +26,7 @@ from .models import (
     KeyRequest, LeaseRequest, Login, OverrideRequest, ParsedKey, SubmissionRequest, GuestSubmission, IdentificationRequest,
     ClassroomCreate, TeacherCreate, TeacherAccountUpdate, TeacherAssignments, TeacherProfileUpdate, TeacherWebLogin,
     QuestionReviewRequest, ImprovementFeedbackRequest, GuidanceSnapshotRequest, WebPublishRequest,
-    SubmissionIdentityUpdate,
+    SubmissionIdentityUpdate, SchoolTeacherUpdate,
 )
 from .security import expiry, now, token_hash, verify_password, hash_password
 from .storage import LocalStorage, storage_for
@@ -35,6 +35,7 @@ from .report_data import report_questions
 from .report_html import render_report
 from .submission_identity import UNKNOWN_NAME, UNKNOWN_CLASS, unassigned_class_id, match_class
 from .lab import LabWorker, install_lab
+from . import school
 
 
 TEACHER_COOKIE = "alc_teacher_session"
@@ -173,6 +174,11 @@ def create_app(settings=None):
                                        or item["class_id"] == unassigned_class_id(user["center_id"])))
             if item["state"] == "QUEUED":
                 item["pages"] = download_urls(conn, item["submission_id"])
+                pinned = school.pinned_copy(conn, item["submission_id"])
+                if pinned:
+                    item["school_key"] = {"id": pinned["key_id"], "sha": pinned["pdf_sha256"],
+                        "url": storage.download_url(pinned["object_key"]), "key": json.loads(pinned["key_json"]),
+                        "identity_state": pinned["identity_state"]}
         return {"batch": batch, "items": items}
 
     def item_for_admin(conn, batch_id, submission_id, user, lock=False):
@@ -291,6 +297,12 @@ def create_app(settings=None):
             return RedirectResponse("/", status_code=303, headers=NO_STORE)
         return FileResponse(Path(__file__).with_name("teacher_queue.html"), media_type="text/html", headers=NO_STORE)
 
+    @app.get("/teacher/tests", include_in_schema=False)
+    def teacher_tests_page(request: Request):
+        if not web_teacher(request):
+            return RedirectResponse("/?view=tests", status_code=303, headers=NO_STORE)
+        return FileResponse(Path(__file__).with_name("school.html"), media_type="text/html", headers=NO_STORE)
+
     @app.get("/teacher/review/{evaluation_id}", include_in_schema=False)
     def teacher_review_page(evaluation_id: str, request: Request):
         user = web_teacher(request)
@@ -331,6 +343,14 @@ def create_app(settings=None):
         return get_or_404(conn.execute("SELECT id,timezone FROM centers WHERE id=?", (center_id,)).fetchone(),
                           "Center not found. Please scan your center's QR code.")
 
+    school.install_school(app, database, storage, admin, require_web_teacher, web_review_writer)
+
+    @app.get("/public/tests")
+    def public_tests(center_id: str | None = None):
+        with database.connect() as conn:
+            center = upload_center(conn, center_id)["id"]
+            return {"managed": school.managed(conn,center), "tests": school.public_tests(conn,center)}
+
     @app.get("/public/center")
     def public_center(center_id: str | None = None):
         with database.connect() as conn:
@@ -353,7 +373,8 @@ def create_app(settings=None):
         with database.connect() as conn:
             center = upload_center(conn, body.center_id)
             center_id = center["id"]
-            class_id = body.class_id or unassigned_class_id(center_id)
+            test = school.upload_target(conn,body,center_id)
+            class_id = test["class_id"] if test else body.class_id or unassigned_class_id(center_id)
             if body.class_id:
                 validate_class_ids(conn, [class_id], center_id)
         pages = []
@@ -366,6 +387,9 @@ def create_app(settings=None):
                 raise HTTPException(413, "Image is empty or exceeds the upload limit")
             pages.append(data)
         sid, uid, timestamp = new_id(), new_id(), now()
+        if test:
+            uid = "school-pending-" + class_id
+            name = UNKNOWN_NAME
         extensions = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
         objects = []
         for n, (page, data) in enumerate(zip(body.pages, pages), 1):
@@ -379,19 +403,25 @@ def create_app(settings=None):
                 raise HTTPException(502, "Image upload failed. Please retry.") from exc
             objects.append((n, key, page.content_type, len(data)))
         with database.connect(write=True) as conn:
-            if not body.class_id:
+            if not test and not body.class_id:
                 conn.execute("INSERT INTO classes(id,center_id,name) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
                              (class_id, center_id, UNKNOWN_CLASS))
             conn.execute("""INSERT INTO users(id,center_id,email,name,password_hash,role,active)
-                            VALUES(?,?,?,?,?,'STUDENT',0)""",
-                         (uid, center_id, f"{uid}@guest.invalid", name, hash_password(secrets.token_urlsafe(24))))
-            if body.class_id:
+                            VALUES(?,?,?,?,?,'STUDENT',0) ON CONFLICT(id) DO NOTHING""",
+                         (uid, center_id, f"{uid}@guest.invalid", name, "" if test else hash_password(secrets.token_urlsafe(24))))
+            if body.class_id and not test:
                 conn.execute("INSERT INTO class_memberships(class_id,user_id) VALUES(?,?)", (class_id, uid))
             conn.execute("""INSERT INTO submissions(id,center_id,student_id,class_id,worksheet_id,subject,worksheet_title,
                             submission_date,created_at,updated_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,'PENDING')""",
-                         (sid, center_id, uid, class_id, "UNIDENTIFIED", "",
-                          "Awaiting worksheet identification", datetime.now(ZoneInfo(center["timezone"])).date().isoformat(),
+                         (sid, center_id, uid, class_id, "school-"+test["published_key"] if test else "UNIDENTIFIED",
+                          test["subject"] if test else "", test["title"] if test else "Awaiting worksheet identification",
+                          datetime.now(ZoneInfo(center["timezone"])).date().isoformat(),
                           timestamp, timestamp))
+            if test:
+                roster={r["roll"]:r["student_id"] for r in conn.execute(
+                    "SELECT roll,student_id FROM school_roster WHERE class_id=? AND active=1",(class_id,))}
+                conn.execute("""INSERT INTO school_copies(submission_id,test_id,key_id,roster_json,identity_state)
+                                VALUES(?,?,?,?,'pending')""",(sid,test["id"],test["published_key"],canonical(roster)))
             for n, key, content_type, size in objects:
                 conn.execute("""INSERT INTO submission_pages(submission_id,page_number,object_key,content_type,byte_size)
                                 VALUES(?,?,?,?,?)""", (sid, n, key, content_type, size))
@@ -515,6 +545,8 @@ def create_app(settings=None):
         return teachers
 
     def set_teacher_username(conn, teacher_id, username):
+        if conn.execute("SELECT id FROM users WHERE LOWER(email)=? AND id<>?",(username,teacher_id)).fetchone():
+            raise HTTPException(409,"This username is already in use")
         conn.execute("DELETE FROM teacher_usernames WHERE user_id=?", (teacher_id,))
         inserted = conn.execute("""INSERT INTO teacher_usernames(user_id,username) VALUES(?,?)
                                    ON CONFLICT(username) DO NOTHING""", (teacher_id, username))
@@ -541,6 +573,51 @@ def create_app(settings=None):
     def lock_teacher(conn, teacher_id, center_id):
         get_or_404(conn.lock_row("SELECT id FROM users WHERE id=? AND center_id=? AND role='TEACHER' AND active=1",
                                  (teacher_id, center_id)).fetchone(), "Teacher not found")
+
+    def save_school_teacher(body,user,uid=None):
+        if not body.username or (not uid and not body.password):
+            raise HTTPException(422,"Enter a username and an initial password for a new teacher.")
+        try:
+            profile=TeacherProfileUpdate(username=body.username,assignments=body.assignments)
+        except ValueError as exc:
+            raise HTTPException(422,"Select distinct subjects or an existing all-subjects assignment.") from exc
+        secret=hash_password(body.password) if body.password else None
+        with database.connect(write=True) as conn:
+            class_ids=list(dict.fromkeys(a.class_id for a in profile.assignments))
+            validate_class_ids(conn,class_ids,user["center_id"])
+            if uid:
+                lock_teacher(conn,uid,user["center_id"])
+                conn.execute("UPDATE users SET name=?,password_hash=COALESCE(?,password_hash) WHERE id=?",(body.name,secret,uid))
+                if secret:
+                    conn.execute("DELETE FROM sessions WHERE user_id=?",(uid,))
+            else:
+                uid=new_id()
+                conn.execute("""INSERT INTO users(id,center_id,email,name,password_hash,role) VALUES(?,?,?,?,?,'TEACHER')""",
+                             (uid,user["center_id"],uid+"@teacher.invalid",body.name,secret))
+            for a in profile.assignments:
+                exists=conn.execute("""SELECT 1 FROM class_memberships m LEFT JOIN teacher_class_subjects x
+                    ON m.class_id=x.class_id AND m.user_id=x.user_id WHERE m.user_id=? AND m.class_id=?
+                    AND COALESCE(x.subject_key,'')=?""",(uid,a.class_id,(a.subject or "").lower())).fetchone()
+                if not exists and (not a.subject or not conn.execute(
+                    "SELECT id FROM school_courses WHERE class_id=? AND subject_key=? AND active=1",
+                    (a.class_id,a.subject.lower())).fetchone()):
+                    raise HTTPException(422,"Choose an active class, section and subject combination.")
+            set_teacher_username(conn,uid,body.username)
+            conn.execute("DELETE FROM class_memberships WHERE user_id=?",(uid,))
+            for cid in class_ids:
+                conn.execute("INSERT INTO class_memberships VALUES(?,?)",(cid,uid))
+            for a in profile.assignments:
+                if a.subject:
+                    conn.execute("INSERT INTO teacher_class_subjects VALUES(?,?,?,?)",(a.class_id,uid,a.subject,a.subject.lower()))
+        return {"id":uid}
+
+    @app.post("/admin/school/teachers",status_code=201)
+    def new_school_teacher(body: SchoolTeacherUpdate,user=Depends(admin)):
+        return save_school_teacher(body,user)
+
+    @app.put("/admin/school/teachers/{uid}")
+    def edit_school_teacher(uid: str,body: SchoolTeacherUpdate,user=Depends(admin)):
+        return save_school_teacher(body,user,uid)
 
     @app.put("/admin/teachers/{teacher_id}")
     def edit_teacher(teacher_id: str, body: TeacherAccountUpdate, user=Depends(admin)):
@@ -785,6 +862,10 @@ def create_app(settings=None):
     @app.get("/admin/parsed-keys")
     def get_parsed_key(worksheet_id: str, pdf_sha256: str, parser_version: str, user=Depends(admin)):
         with database.connect() as conn:
+            if worksheet_id.startswith("school-"):
+                get_or_404(conn.execute("""SELECT v.key_id FROM school_test_versions v JOIN school_tests t ON t.id=v.test_id
+                    JOIN school_courses c ON c.id=t.course_id JOIN school_sections s ON s.class_id=c.class_id
+                    WHERE v.key_id=? AND s.center_id=?""", (worksheet_id[7:], user["center_id"])).fetchone(), "Parsed key not found")
             row = get_or_404(conn.execute(
                 """SELECT id,key_hash,key_json,max_score FROM parsed_keys
                    WHERE worksheet_id=? AND pdf_sha256=? AND parser_version=?""",
@@ -844,6 +925,8 @@ def create_app(settings=None):
                 (submission_id, user["center_id"])).fetchone(), "Submission not found")
             if row["active"] or row["email"] != f'{row["student_id"]}@guest.invalid':
                 raise HTTPException(409, "Only camera-uploaded student identities can be edited here")
+            if school.pinned_copy(conn,submission_id):
+                raise HTTPException(409,"Use the roll review in Class & teacher management for this test.")
             if body.class_id is not None:
                 validate_class_ids(conn, [body.class_id], user["center_id"])
                 if row["status"] == "QUEUED":
@@ -909,6 +992,8 @@ def create_app(settings=None):
         with database.connect(write=True) as conn:
             item = item_for_admin(conn, batch_id, submission_id, user, lock=True)
             check_lease(item, body.lease_token)
+            if school.pinned_copy(conn,submission_id):
+                raise HTTPException(409,"This submission uses a published test and section roster.")
             if body.worksheet_id is not None:
                 if item["worksheet_id"] not in ("UNIDENTIFIED", body.worksheet_id):
                     raise HTTPException(409, "Worksheet identification already set")
@@ -939,6 +1024,8 @@ def create_app(settings=None):
 
     @app.post("/admin/parsed-keys", status_code=201)
     def put_key(body: KeyRequest, user=Depends(admin)):
+        if body.worksheet_id.startswith("school-"):
+            raise HTTPException(409, "Publish this test rubric from the teacher workspace.")
         key_value = body.key.model_dump()
         key_hash = digest(key_value)
         key_id = new_id()
@@ -1012,6 +1099,9 @@ def create_app(settings=None):
             check_lease(item, body.lease_token)
             key_row = get_or_404(conn.execute("SELECT * FROM parsed_keys WHERE id=? AND worksheet_id=?",
                                              (body.parsed_key_id, item["worksheet_id"])).fetchone(), "Parsed key not found")
+            pinned = school.pinned_copy(conn,submission_id)
+            if pinned and (pinned["key_id"]!=body.parsed_key_id or pinned["identity_state"] not in ("matched","confirmed")):
+                raise HTTPException(409,"Resolve the roll number and use the pinned teacher rubric.")
             if body.guidance_snapshot_id:
                 get_or_404(conn.execute("""SELECT id FROM batch_grading_guidance WHERE id=? AND batch_id=? AND class_id=?
                     AND parsed_key_id=? AND rules_hash=?""", (body.guidance_snapshot_id, batch_id, item["class_id"],
@@ -1054,6 +1144,10 @@ def create_app(settings=None):
                          (body.failure_code, body.error, batch_id, submission_id))
             conn.execute("UPDATE submissions SET status='FAILED',failure_code=?,updated_at=? WHERE id=?",
                          (body.failure_code, now(), submission_id))
+            if body.failure_code=="ROLL_REVIEW":
+                pinned=school.pinned_copy(conn,submission_id)
+                if pinned and pinned["identity_state"] in ("matched","confirmed"):
+                    conn.execute("UPDATE submissions SET status='PENDING',failure_code=NULL WHERE id=?",(submission_id,))
             apply_pending_class(conn, submission_id)
             finish_batch(conn, batch_id)
         return {"status": "FAILED", "failure_code": body.failure_code}

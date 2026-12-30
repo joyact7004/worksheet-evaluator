@@ -1,0 +1,175 @@
+import base64
+from io import BytesIO
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
+
+import httpx
+from PIL import Image
+
+import api_batch_runner as runner
+import test_lab
+from backend.school import read_roll
+from test_backend import AI
+
+
+class SchoolTests(unittest.TestCase):
+    def setUp(self):
+        fixture=test_lab.LabPilotTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.client,self.app,self.fixture=fixture.client,fixture.app,fixture
+        self.client.base_url=httpx.URL("https://testserver")
+        self.admin=fixture.headers
+        self.course={}
+        for section in ("A","B"):
+            c=self.req("POST","/admin/school/courses",{"grade":"6","section":section,"subject":"Science"})
+            self.course[section]=c["id"]
+        catalog=self.req("GET","/admin/school")["courses"]
+        self.section={c["section"]:c["class_id"] for c in catalog}
+        self.students={}
+        for section in ("A","B"):
+            self.students[section]=self.req("POST","/admin/school/students",{"class_id":self.section[section],
+                "roll":"007","name":"Student "+section})["id"]
+        self.teacher=self.req("POST","/admin/school/teachers",{"name":"Teacher A","username":"teacher-a",
+            "password":"local-test-only","assignments":[{"class_id":self.section["A"],"subject":"Science"}]})["id"]
+        self.req("POST","/teacher/web/login",{"username":"teacher-a","password":"local-test-only"})
+        self.tid=self.req("POST","/teacher/web/tests",{"course_id":self.course["A"],"title":"Plant structures"})["id"]
+        self.base="/teacher/web/tests/"+self.tid
+
+    def req(self, method, path, body=None, expected=None):
+        r=self.client.request(method,path,headers=self.admin,json=body)
+        if expected:
+            self.assertEqual(r.status_code,expected,r.text[:320])
+        else:
+            self.assertLess(r.status_code,300,r.text[:320])
+        return r.json() if r.content else {}
+
+    def publish(self):
+        result=self.req("POST",self.base+"/pdf",{"revision":0,"data":base64.b64encode(self.fixture.pdf).decode()})
+        self.assertTrue(result["reused"])
+        k=self.req("POST",self.base+"/publish",{"revision":1})
+        return k["key_version"]
+
+    def submit(self,key):
+        def put(url, *, headers,content,timeout):
+            path=self.app.state.storage.path(unquote(urlsplit(url).path).split("/storage/")[1])
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(content)
+            return httpx.Response(201,request=httpx.Request("PUT","https://storage.example"))
+        img=BytesIO()
+        Image.new("RGB",(300,500),"white").save(img,"PNG")
+        payload={"center_id":"c","test_id":self.tid,"class_id":self.section["A"],"key_version":key,
+                 "pages":[{"content_type":"image/png","data":base64.b64encode(img.getvalue()).decode()}]}
+        with patch("httpx.put",side_effect=put):
+            return self.req("POST","/public/submissions",payload)["submission_id"]
+
+    def test_hierarchy_publish_pin_and_full_batch(self):
+        self.assertEqual([c["id"] for c in self.req("GET","/teacher/web/tests")["courses"]],[self.course["A"]])
+        self.req("POST","/teacher/web/tests",{"course_id":self.course["B"],"title":"Wrong class"},404)
+        self.assertEqual(self.req("GET","/public/tests?center_id=c")["tests"],[])
+        key=self.publish()
+        sid=self.submit(key)
+        edited=self.req("GET",self.base)["rubric"]
+        edited["items"][0]["expected_answer"]="Different expected answer"
+        self.req("PUT",self.base+"/draft",{"revision":2,"rubric":edited})
+        self.req("PUT",self.base+"/draft",{"revision":2,"rubric":edited},409)
+        new=self.req("POST",self.base+"/publish",{"revision":3})["key_version"]
+        self.assertNotEqual(key,new)
+        public=self.req("GET","/public/tests?center_id=c")["tests"]
+        self.assertEqual([t["key_version"] for t in public],[new])
+        self.assertNotIn("007",json.dumps(public))
+        self.req("POST","/public/submissions",{"center_id":"c","pages":[{"content_type":"image/png","data":"MQ=="}]},422)
+        run=self.req("POST","/lab/api/open/"+sid)["id"]
+        state=self.req("GET","/lab/api/runs/"+run)
+        self.assertEqual(state["selection"]["rubric"],"registered:"+key)
+        self.req("PUT","/lab/api/runs/"+run+"/selection",{"revision":0,"stage":"rubric","ref":"registered:"+new},409)
+        self.req("POST","/lab/api/runs/"+run+"/attempts",{"revision":0,"stage":"transcribe","model":"openai/gpt-6-luna",
+            "request_id":"00000000-0000-4000-9000-000000000001"},409)
+        with self.app.state.database.connect() as conn:
+            day=conn.execute("SELECT submission_date FROM submissions WHERE id=?",(sid,)).fetchone()["submission_date"]
+        batch=self.req("POST","/admin/batches",{"date":day,"idempotency_key":"school-fixture"})
+        bid=batch["batch"]["id"]
+        self.assertEqual(batch["items"][0]["school_key"]["id"],key)
+
+        def ocr(crop):
+            self.assertEqual(Image.open(BytesIO(crop)).size,(300,150))
+            return "007",""
+        class Client:
+            def request(_,method,path,**kwargs):
+                kwargs.pop("transient_retries",None)
+                r=self.client.request(method,path,headers=self.admin,**kwargs)
+                if not r.is_success: raise AssertionError(r.text)
+                return r.json()
+        def download(url,destination):
+            name=unquote(urlsplit(url).path).split("/storage/")[1]
+            destination.parent.mkdir(parents=True,exist_ok=True)
+            destination.write_bytes(self.app.state.storage.path(name).read_bytes())
+        def grade(item,row,out,*args,**kw):
+            self.assertEqual(json.loads(Path(row["key_path"]).read_text())["items"][0]["expected_answer"],
+                             self.fixture.key["items"][0]["expected_answer"])
+            out.mkdir(parents=True,exist_ok=True)
+            path=out/"evaluation.json";path.write_text(json.dumps(AI));return path, AI
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as d, patch("backend.school.read_roll",side_effect=ocr), \
+                patch.object(runner,"download_page",side_effect=download),patch.object(runner,"resolve_local_tool"), \
+                patch.object(runner.runner,"run_attempt",side_effect=grade),patch.object(runner,"discover_keys",side_effect=lambda r:r), \
+                patch("grade_worksheet.run_codex",side_effect=AssertionError("Unexpected key or identification inference")):
+            result=runner._run_api_batch(Client(),bid,{"worksheets":{}},Path(d),1,30,None,None)
+        self.assertEqual(result["items"][0]["state"],"EVALUATED")
+        with self.app.state.database.connect() as conn:
+            row=conn.execute("""SELECT s.student_id,e.parsed_key_id FROM submissions s JOIN evaluations e
+                ON e.submission_id=s.id WHERE s.id=?""",(sid,)).fetchone()
+            self.assertEqual((row["student_id"],row["parsed_key_id"]),(self.students["A"],key))
+
+    def test_review_scoping_draft_generation_and_management(self):
+        key=self.publish()
+        with patch("backend.lab_engine.call_openrouter",return_value={"choices":[{"message":{"content":json.dumps(self.fixture.key)}}]}):
+            self.req("POST",self.base+"/parse",{"revision":2})
+        sid=self.submit(key)
+        rid=self.req("POST","/lab/api/open/"+sid)["id"]
+        with patch("backend.school.read_roll",return_value=(None,"Illegible roll")):
+            result=self.req("POST","/lab/api/runs/"+rid+"/roll")
+        self.assertEqual(result["identity_state"],"review")
+        self.req("POST",f"/admin/school/copies/{sid}/confirm",{"roll":"7"},422)
+        self.req("POST",f"/admin/school/copies/{sid}/confirm",{"roll":"007"})
+        self.assertEqual(self.req("POST","/lab/api/runs/"+rid+"/roll")["student_name"],"Student A")
+        attempts=self.req("GET","/lab/api/runs/"+rid)["attempts"]
+        self.assertTrue(all(a["usage"]["cost"]==0 for a in attempts))
+        self.req("POST","/admin/school/students",{"class_id":self.section["A"],"roll":"007","name":"Duplicate"},409)
+        self.req("PUT","/admin/school/courses/"+self.course["B"],{"grade":"6","section":"B","subject":"Maths"})
+        self.req("DELETE","/admin/school/courses/"+self.course["B"])
+        self.req("PUT","/admin/school/teachers/"+self.teacher,{"name":"Updated","username":"new-teacher",
+            "assignments":[{"class_id":self.section["A"],"subject":"Unconfigured"}]},422)
+        self.assertEqual(self.req("GET","/admin/teachers")[0]["username"],"teacher-a")
+        self.req("DELETE","/admin/teachers/"+self.teacher)
+        self.req("GET","/teacher/web/tests",expected=401)
+
+    def test_ocr_abstains_on_low_confidence_or_multiple_numbers(self):
+        def read(lines):
+            tsv="level\tblock_num\tpar_num\tline_num\tconf\ttext\n"
+            for idx,(words,conf) in enumerate(lines):
+                for w in words.split():
+                    tsv+=f"5\t1\t1\t{idx}\t{conf}\t{w}\n"
+            from subprocess import CompletedProcess
+            with patch("backend.school.subprocess.run",return_value=CompletedProcess([],0,tsv.encode())):
+                return read_roll(b"synthetic crop")[0]
+        self.assertEqual(read([("Roll No: 007",94)]),"007")
+        for lines in [[("Class 7",99)],[("Roll No: 007",70)],[("Roll: 007 1",95)],
+                      [("Roll: 007",94),("Roll: 008",95)]]:
+            self.assertIsNone(read(lines))
+
+    def test_teacher_key_scope_and_stale_upload(self):
+        first = self.publish()
+        url = "/admin/parsed-keys"
+        query = {"worksheet_id": "school-" + first, "pdf_sha256": self.fixture.sha, "parser_version": "teacher-v1"}
+        self.assertEqual(self.client.get(url, params=query, headers=self.admin).status_code, 200)
+        outside = {"Authorization": "Bearer outside"}
+        self.assertEqual(self.client.get(url, params=query, headers=outside).status_code, 404)
+        self.req("POST", url, {**query, "key": self.fixture.key}, 409)
+        self.req("POST", self.base + "/publish", {"revision": 2})
+        with patch("httpx.put", side_effect=AssertionError("Stale selection must be rejected before storing images")):
+            self.req("POST", "/public/submissions", {"center_id": "c", "test_id": self.tid, "key_version": first,
+                     "pages": [{"content_type": "image/png", "data": "MQ=="}]}, 409)

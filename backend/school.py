@@ -1,0 +1,431 @@
+"""School test setup and roll identification shared by the lab and the batch runner."""
+import base64
+import binascii
+import csv
+from datetime import datetime, timedelta, timezone
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from uuid import uuid4
+
+from fastapi import Depends, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+from pydantic import Field
+
+from . import lab_engine as engine
+from .models import ParsedKey, StrictModel
+from .security import now
+
+
+HERE = Path(__file__).parent
+COURSES = """SELECT c.id,c.class_id,c.subject,c.active,s.grade,s.section,s.center_id
+             FROM school_courses c JOIN school_sections s ON s.class_id=c.class_id"""
+TEACHES = """EXISTS (SELECT 1 FROM teacher_class_subjects m WHERE m.class_id=c.class_id
+                    AND m.user_id=? AND m.subject_key=c.subject_key)"""
+TESTS = """SELECT t.*,c.class_id,c.subject,s.center_id,s.grade,s.section FROM school_tests t
+           JOIN school_courses c ON c.id=t.course_id JOIN school_sections s ON s.class_id=c.class_id"""
+
+
+def found(row, message):
+    if row is None:
+        raise HTTPException(404, message)
+    return dict(row)
+
+
+def label(value):
+    result = " ".join(value.split())
+    if not result:
+        raise HTTPException(422, "Enter a nonempty name.")
+    return result
+
+
+class Course(StrictModel):
+    grade: str = Field(min_length=1, max_length=80)
+    section: str = Field(min_length=1, max_length=50)
+    subject: str = Field(min_length=1, max_length=120)
+
+
+class Student(StrictModel):
+    name: str = Field(min_length=1, max_length=150)
+    roll: str = Field(pattern=r"^[0-9]{1,12}$")
+    class_id: str
+
+
+class NewTest(StrictModel):
+    course_id: str
+    title: str = Field(min_length=1, max_length=250)
+
+
+class Revision(StrictModel):
+    revision: int = Field(ge=0)
+
+
+class KeyPDF(Revision):
+    data: str = Field(min_length=1, max_length=22000000)
+
+
+class RubricEdit(Revision):
+    rubric: ParsedKey
+
+
+class ConfirmRoll(StrictModel):
+    roll: str = Field(pattern=r"^[0-9]{1,12}$")
+
+
+def public_tests(conn, center):
+    return [dict(r) for r in conn.execute("""SELECT t.id,t.title,t.published_key AS key_version,c.subject,
+        c.id AS course_id,c.class_id,s.grade,s.section FROM school_tests t JOIN school_courses c ON c.id=t.course_id
+        JOIN school_sections s ON s.class_id=c.class_id WHERE s.center_id=? AND c.active=1
+        AND t.published_key IS NOT NULL ORDER BY s.grade,s.section,c.subject,t.created_at DESC""", (center,))]
+
+
+def managed(conn,center):
+    # A center may build its roster while existing QR uploads continue.
+    return conn.execute(TESTS+" WHERE s.center_id=? AND t.published_key IS NOT NULL LIMIT 1",
+                        (center,)).fetchone() is not None
+
+
+def upload_target(conn, body, center):
+    if not body.test_id:
+        if body.key_version or managed(conn, center):
+            raise HTTPException(422, "Select a published test for this upload.")
+        return None
+    test = found(conn.execute(TESTS + " WHERE t.id=? AND s.center_id=? AND c.active=1 AND t.published_key IS NOT NULL",
+                              (body.test_id, center)).fetchone(), "Test unavailable for this center.")
+    if test["published_key"] != body.key_version or (body.class_id and test["class_id"] != body.class_id):
+        raise HTTPException(409, "The selected test changed. Refresh the test list.")
+    return test
+
+
+def pinned_copy(conn, sid):
+    row = conn.execute("""SELECT p.identity_state,p.detected_roll,p.reason,p.key_id,p.test_id,k.pdf_sha256,
+        k.key_json,k.worksheet_id,f.object_key FROM school_copies p JOIN parsed_keys k ON k.id=p.key_id
+        JOIN submissions s ON s.id=p.submission_id JOIN lab_sources f ON f.center_id=s.center_id AND f.sha=k.pdf_sha256
+        WHERE p.submission_id=?""", (sid,)).fetchone()
+    return dict(row) if row else None
+
+
+def read_roll(crop):
+    """Accept a single explicitly labelled numeric roll on one confident OCR line."""
+    try:
+        result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
+                                input=crop, capture_output=True, timeout=18, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None, "Local OCR unavailable. Inspect the first-page crop."
+    lines = {}
+    for word in csv.DictReader(StringIO(result.stdout.decode("utf-8", "replace")), delimiter="\t"):
+        if word.get("level") == "5" and word.get("text", "").strip():
+            line = tuple(word[k] for k in ("block_num","par_num","line_num"))
+            lines.setdefault(line, []).append(word)
+    hits = []
+    for words in lines.values():
+        text = " ".join(w["text"] for w in words)
+        pattern = r"\broll\s*(?:number|no\.?)?\s*[:#.=\-]?\s*([0-9]{1,12})(?=\s|$)"
+        for match in re.finditer(pattern, text, re.I):
+            start = 0
+            confidence = []
+            for word in words:
+                end = start + len(word["text"])
+                if start < match.end() and end > match.start():
+                    confidence.append(float(word["conf"]))
+                start = end + 1
+            # A split digit, correction or range must be reviewed as a whole.
+            tail=text[match.end():]
+            if re.match(r"^\s*(?:[0-9]|[/,\-]\s*[0-9])",tail):
+                return None,"Multiple or split roll digits. Inspect the crop."
+            hits.append((match[1], min(confidence)))
+    if len(hits) == 1 and hits[0][1] >= 85:
+        return hits[0][0], ""
+    return None, "The header needs one clearly labelled roll number. Inspect the crop."
+
+
+def resolve_identity(database, storage, sid, user, *, manual=None):
+    with database.connect() as conn:
+        row = found(conn.execute("""SELECT p.*,s.center_id,f.object_key FROM school_copies p
+            JOIN submissions s ON s.id=p.submission_id JOIN submission_pages f ON f.submission_id=s.id AND f.page_number=1
+            WHERE s.id=? AND s.center_id=?""", (sid,user["center_id"])).fetchone(), "Test submission unavailable.")
+    if row["identity_state"] in ("matched","confirmed") or (row["identity_state"]=="review" and manual is None):
+        return {k:row[k] for k in ("identity_state","detected_roll","reason")}
+    roll, reason = manual, ""
+    if manual is None:
+        try:
+            crop = engine.image_bytes(engine.read_object(storage, row["object_key"]), crop=True)
+            roll, reason = read_roll(crop)
+        except (OSError, ValueError):
+            roll, reason = None, "The header image could not be read."
+    student = json.loads(row["roster_json"]).get(roll)
+    if manual is not None and not student:
+        with database.connect() as conn:
+            added=conn.execute("""SELECT r.student_id FROM school_roster r JOIN submissions s ON s.class_id=r.class_id
+                                  WHERE s.id=? AND r.roll=? AND r.active=1""",(sid,roll)).fetchone()
+        if not added:
+            raise HTTPException(422, "Add that student to the selected section roster first.")
+        student=added["student_id"]
+    state = ("confirmed" if manual else "matched") if student else "review"
+    if not student and not reason:
+        reason = "The roll does not match this section's roster."
+    with database.connect(write=True) as conn:
+        current = conn.lock_row("SELECT * FROM school_copies WHERE submission_id=?", (sid,)).fetchone()
+        if current["identity_state"] in ("matched","confirmed"):
+            return {k:current[k] for k in ("identity_state","detected_roll","reason")}
+        if student:
+            conn.execute("UPDATE submissions SET student_id=?,updated_at=? WHERE id=?", (student,now(),sid))
+            conn.execute("""UPDATE submissions SET status='PENDING',failure_code=NULL WHERE id=?
+                            AND status='FAILED' AND failure_code='ROLL_REVIEW'""",(sid,))
+        conn.execute("""UPDATE school_copies SET identity_state=?,detected_roll=?,reason=?,resolved_by=?,resolved_at=?
+                        WHERE submission_id=?""", (state,roll,reason,user["id"] if manual else "local-ocr",now(),sid))
+    return {"identity_state":state,"detected_roll":roll,"reason":reason}
+
+
+def install_school(app, database, storage, admin, teacher, writer):
+    @app.get("/lab/school")
+    def school_page():
+        return FileResponse(HERE/"school.html")
+
+    @app.get("/school/workspace.js")
+    def school_js():
+        return FileResponse(HERE/"school.js")
+
+    @app.get("/admin/school")
+    def admin_school(user=Depends(admin)):
+        with database.connect() as conn:
+            courses = [dict(r) for r in conn.execute(COURSES + " WHERE s.center_id=? AND c.active=1 ORDER BY grade,section,subject",
+                                                     (user["center_id"],))]
+            students = [dict(r) for r in conn.execute("""SELECT r.class_id,r.roll,u.name FROM school_roster r
+                JOIN users u ON r.student_id=u.id WHERE u.center_id=? AND r.active=1 ORDER BY r.class_id,r.roll""",
+                (user["center_id"],))]
+            reviews = [dict(r) for r in conn.execute("""SELECT p.submission_id,p.identity_state,p.reason,t.title,s.name AS class_name,u.class_id
+                FROM school_copies p JOIN school_tests t ON t.id=p.test_id JOIN submissions u ON u.id=p.submission_id
+                JOIN classes s ON s.id=u.class_id WHERE u.center_id=? AND p.identity_state IN ('pending','review')
+                ORDER BY u.created_at""", (user["center_id"],))]
+        return {"courses":courses,"students":students,"reviews":reviews}
+
+    def save_course(body, user, cid=None):
+        grade,section,subject = map(label,(body.grade,body.section,body.subject))
+        grade = "Class " + re.sub(r"^(class|grade)\s+", "", grade, flags=re.I)
+        center = user["center_id"]
+        with database.connect(write=True) as conn:
+            conn.lock_row("SELECT id FROM centers WHERE id=?", (center,)).fetchone()
+            old = None
+            if cid:
+                old = found(conn.execute(COURSES+" WHERE c.id=? AND s.center_id=? AND c.active=1",(cid,center)).fetchone(),"Course unavailable.")
+                if (grade,section,subject)==(old["grade"],old["section"],old["subject"]):
+                    return {"id":cid}
+                if conn.execute("SELECT id FROM school_tests WHERE course_id=? LIMIT 1",(cid,)).fetchone():
+                    raise HTTPException(409,"This combination has tests. Archive it and create the replacement.")
+                if conn.execute("SELECT user_id FROM teacher_class_subjects WHERE class_id=? AND subject_key=?",
+                                (old["class_id"],old["subject"].lower())).fetchone():
+                    raise HTTPException(409,"Remove the teacher mapping before moving or renaming this combination.")
+            s = conn.execute("SELECT class_id FROM school_sections WHERE center_id=? AND grade_key=? AND section_key=?",
+                             (center,grade.lower(),section.lower())).fetchone()
+            if s:
+                class_id=s["class_id"]
+            else:
+                display=f"{grade} {section}"
+                existing=conn.execute("SELECT id FROM classes WHERE center_id=? AND LOWER(name)=LOWER(?)",(center,display)).fetchone()
+                class_id=existing["id"] if existing else uuid4().hex
+                if not existing:
+                    conn.execute("INSERT INTO classes VALUES(?,?,?)",(class_id,center,display))
+                conn.execute("INSERT INTO school_sections VALUES(?,?,?,?,?,?)",(class_id,center,grade,section,grade.lower(),section.lower()))
+            prior=conn.execute("SELECT id,active FROM school_courses WHERE class_id=? AND subject_key=?",
+                               (class_id,subject.lower())).fetchone()
+            if prior and prior["id"]!=cid:
+                if not cid and not prior["active"]:
+                    conn.execute("UPDATE school_courses SET active=1 WHERE id=?",(prior["id"],))
+                    return {"id":prior["id"]}
+                raise HTTPException(409,"This combination already exists.")
+            if cid:
+                conn.execute("UPDATE school_courses SET class_id=?,subject=?,subject_key=? WHERE id=?",(class_id,subject,subject.lower(),cid))
+            else:
+                cid=uuid4().hex
+                conn.execute("INSERT INTO school_courses VALUES(?,?,?,?,1)",(cid,class_id,subject,subject.lower()))
+            return {"id":cid}
+
+    @app.post("/admin/school/courses",status_code=201)
+    def create_course(body: Course,user=Depends(admin)):
+        return save_course(body,user)
+
+    @app.put("/admin/school/courses/{cid}")
+    def change_course(cid: str,body: Course,user=Depends(admin)):
+        return save_course(body,user,cid)
+
+    @app.delete("/admin/school/courses/{cid}")
+    def archive(cid: str,user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            found(conn.execute(COURSES+" WHERE c.id=? AND s.center_id=?",(cid,user["center_id"])).fetchone(),"Course unavailable.")
+            conn.execute("UPDATE school_courses SET active=0 WHERE id=?",(cid,))
+        return {"archived":True}
+
+    @app.post("/admin/school/students",status_code=201)
+    def enroll(body: Student,user=Depends(admin)):
+        uid=uuid4().hex
+        with database.connect(write=True) as conn:
+            found(conn.lock_row("SELECT class_id FROM school_sections WHERE class_id=? AND center_id=?",
+                                (body.class_id,user["center_id"])).fetchone(),"Section unavailable.")
+            if conn.execute("SELECT student_id FROM school_roster WHERE class_id=? AND roll=?",(body.class_id,body.roll)).fetchone():
+                raise HTTPException(409,"That roll is already assigned in this section.")
+            conn.execute("""INSERT INTO users(id,center_id,email,name,password_hash,role,active) VALUES(?,?,?,?,'','STUDENT',0)""",
+                         (uid,user["center_id"],uid+"@roster.invalid",label(body.name)))
+            conn.execute("INSERT INTO school_roster VALUES(?,?,?,1)",(uid,body.class_id,body.roll))
+            conn.execute("INSERT INTO class_memberships VALUES(?,?)",(body.class_id,uid))
+        return {"id":uid}
+
+    @app.post("/admin/school/copies/{sid}/identify")
+    def identify(sid: str,user=Depends(admin)):
+        return resolve_identity(database,storage,sid,user)
+
+    @app.post("/admin/school/copies/{sid}/confirm")
+    def confirm(sid: str,body: ConfirmRoll,user=Depends(admin)):
+        return resolve_identity(database,storage,sid,user,manual=body.roll)
+
+    @app.get("/admin/school/copies/{sid}/crop")
+    def inspect(sid: str,user=Depends(admin)):
+        with database.connect() as conn:
+            row=found(conn.execute("""SELECT f.object_key FROM submission_pages f JOIN submissions s ON s.id=f.submission_id
+                JOIN school_copies p ON p.submission_id=s.id WHERE s.id=? AND s.center_id=? AND f.page_number=1""",
+                (sid,user["center_id"])).fetchone(),"Copy unavailable.")
+        return Response(engine.image_bytes(engine.read_object(storage,row["object_key"]),crop=True),media_type="image/jpeg",
+                        headers={"Cache-Control":"no-store"})
+
+    def teacher_test(conn,tid,user,revision=None):
+        if revision is not None:
+            conn.lock_row("SELECT id FROM school_tests WHERE id=?",(tid,)).fetchone()
+        test=found(conn.execute(TESTS+" WHERE t.id=? AND s.center_id=? AND c.active=1 AND "+TEACHES,
+                                (tid,user["center_id"],user["id"])).fetchone(),"Test unavailable for your assignments.")
+        if revision is not None and revision!=test["revision"]:
+            raise HTTPException(409,"This draft changed. Reopen it before saving.")
+        return test
+
+    @app.get("/teacher/web/tests")
+    def teacher_home(user=Depends(teacher)):
+        with database.connect() as conn:
+            args=(user["center_id"],user["id"])
+            courses=[dict(r) for r in conn.execute(COURSES+" WHERE c.active=1 AND s.center_id=? AND "+TEACHES+" ORDER BY grade,section,subject",args)]
+            tests=[dict(r) for r in conn.execute("""SELECT t.id,t.title,t.course_id,t.published_key FROM school_tests t
+                JOIN school_courses c ON c.id=t.course_id JOIN school_sections s ON s.class_id=c.class_id
+                WHERE c.active=1 AND s.center_id=? AND """+TEACHES+" ORDER BY t.created_at DESC",args)]
+        return {"courses":courses,"tests":tests}
+
+    @app.post("/teacher/web/tests",status_code=201)
+    def create_test(body: NewTest,user=Depends(writer)):
+        tid=uuid4().hex
+        with database.connect(write=True) as conn:
+            found(conn.execute(COURSES+" WHERE c.id=? AND c.active=1 AND s.center_id=? AND "+TEACHES,
+                               (body.course_id,user["center_id"],user["id"])).fetchone(),"Course unavailable for your assignments.")
+            conn.execute("INSERT INTO school_tests(id,course_id,title,owner_id,created_at) VALUES(?,?,?,?,?)",
+                         (tid,body.course_id,label(body.title),user["id"],now()))
+        return {"id":tid}
+
+    @app.get("/teacher/web/tests/{tid}")
+    def detail(tid: str,user=Depends(teacher)):
+        with database.connect() as conn:
+            test=teacher_test(conn,tid,user)
+            test["rubric"]=json.loads(test.pop("draft_json") or "null")
+            return test
+
+    @app.post("/teacher/web/tests/{tid}/pdf")
+    def attach_pdf(tid: str,body: KeyPDF,user=Depends(writer)):
+        with database.connect() as conn:
+            test=teacher_test(conn,tid,user)
+        try:
+            data=base64.b64decode(body.data,validate=True)
+            if not data.startswith(b"%PDF-") or len(data)>app.state.settings.max_upload_bytes:
+                raise ValueError("Select a PDF within the upload limit.")
+            count=engine.pdf_pages(data)
+        except (ValueError,binascii.Error) as exc:
+            raise HTTPException(422,str(exc)) from exc
+        digest=engine.sha(data)
+        key=f"{storage.settings.object_prefix}/lab/{user['center_id']}/keys/{digest}.pdf"
+        engine.save_pdf(storage,key,data)
+        with database.connect(write=True) as conn:
+            test=teacher_test(conn,tid,user,body.revision)
+            conn.execute("""INSERT INTO lab_sources VALUES(?,?,?,?,?) ON CONFLICT(center_id,sha) DO NOTHING""",
+                         (user["center_id"],digest,test["title"],key,count))
+            # Possession of the exact PDF permits reuse of its existing normalized rubric.
+            saved=conn.execute("""SELECT key_json FROM parsed_keys WHERE pdf_sha256=? AND substr(worksheet_id,1,7)<>'school-'
+                                  ORDER BY created_at DESC,id LIMIT 1""",(digest,)).fetchone()
+            prior=conn.execute("""SELECT k.key_json FROM school_test_versions v JOIN parsed_keys k ON k.id=v.key_id
+                JOIN school_tests t ON t.id=v.test_id JOIN school_courses c ON c.id=t.course_id
+                JOIN school_sections s ON s.class_id=c.class_id WHERE k.pdf_sha256=? AND s.center_id=?
+                ORDER BY CASE WHEN t.id=? THEN 0 ELSE 1 END,v.published_at DESC,v.key_id LIMIT 1""",
+                (digest,user["center_id"],tid)).fetchone()
+            saved=prior or saved
+            conn.execute("UPDATE school_tests SET pdf_sha=?,draft_json=?,revision=revision+1,parse_started=NULL WHERE id=?",
+                         (digest,saved["key_json"] if saved else None,tid))
+        return {"reused":bool(saved)}
+
+    @app.get("/teacher/web/tests/{tid}/pdf")
+    def view_pdf(tid: str,user=Depends(teacher)):
+        with database.connect() as conn:
+            test=teacher_test(conn,tid,user)
+            source=found(conn.execute("SELECT object_key FROM lab_sources WHERE center_id=? AND sha=?",
+                                      (user["center_id"],test["pdf_sha"])).fetchone(),"Upload a key first.")
+        return Response(engine.read_object(storage,source["object_key"]),media_type="application/pdf",headers={"Cache-Control":"no-store"})
+
+    @app.post("/teacher/web/tests/{tid}/parse")
+    def parse(tid: str,body: Revision,user=Depends(writer)):
+        if not os.getenv("OPENROUTER_API_KEY"):
+            raise HTTPException(503,"Configure the server's OpenRouter key or enter the rubric manually.")
+        with database.connect(write=True) as conn:
+            test=teacher_test(conn,tid,user,body.revision)
+            source=found(conn.execute("SELECT * FROM lab_sources WHERE center_id=? AND sha=?",
+                                      (user["center_id"],test["pdf_sha"])).fetchone(),"Upload the test PDF first.")
+            cutoff=(datetime.now(timezone.utc)-timedelta(minutes=10)).isoformat(timespec="seconds")
+            if test["parse_started"] and test["parse_started"]>cutoff:
+                raise HTTPException(409,"Rubric generation is in progress.")
+            conn.execute("UPDATE school_tests SET parse_started=?,revision=revision+1 WHERE id=?",(now(),tid))
+        try:
+            images=engine.pdf_pages(engine.read_object(storage,source["object_key"]),render=True)
+            result=engine.call_openrouter("openai/gpt-6-luna",engine.stage_prompt("rubric"),images)
+            choice=result["choices"][0]
+            if choice.get("finish_reason") in ("length","error","content_filter"):
+                raise ValueError("Incomplete rubric")
+            value=engine.parse_output("rubric",choice["message"]["content"],source)
+            with database.connect(write=True) as conn:
+                teacher_test(conn,tid,user,body.revision+1)
+                conn.execute("UPDATE school_tests SET draft_json=?,parse_started=NULL,revision=revision+1 WHERE id=?",(engine.encoded(value),tid))
+        except Exception as exc:
+            with database.connect(write=True) as conn:
+                conn.execute("UPDATE school_tests SET parse_started=NULL WHERE id=? AND revision=?",(tid,body.revision+1))
+            if isinstance(exc,HTTPException):
+                raise
+            raise HTTPException(502,"Rubric generation failed. Reopen the test to retry or edit manually.") from exc
+        return {"generated":True}
+
+    @app.put("/teacher/web/tests/{tid}/draft")
+    def save(tid: str,body: RubricEdit,user=Depends(writer)):
+        with database.connect(write=True) as conn:
+            test=teacher_test(conn,tid,user,body.revision)
+            src=found(conn.execute("SELECT page_count FROM lab_sources WHERE sha=? AND center_id=?",
+                                   (test["pdf_sha"],user["center_id"])).fetchone(),"Attach a PDF first.")
+            if any(i.source_page>src["page_count"] for i in body.rubric.items):
+                raise HTTPException(422,"A rubric item cites a page outside the PDF.")
+            conn.execute("UPDATE school_tests SET draft_json=?,revision=revision+1,parse_started=NULL WHERE id=?",
+                         (engine.encoded(body.rubric.model_dump()),tid))
+        return {"saved":True}
+
+    @app.post("/teacher/web/tests/{tid}/publish")
+    def publish(tid: str,body: Revision,user=Depends(writer)):
+        with database.connect(write=True) as conn:
+            test=teacher_test(conn,tid,user,body.revision)
+            if not test["pdf_sha"] or not test["draft_json"] or test["parse_started"]:
+                raise HTTPException(409,"Review a completed rubric before publishing.")
+            rubric=ParsedKey.model_validate_json(test["draft_json"])
+            # Pin the same dotted identifiers that the desktop grader validates.
+            for item in rubric.items:
+                dotted=re.sub(r"\s*\(\s*([A-Za-z0-9]+)\s*\)",r".\1",item.question_id.strip())
+                item.question_id=re.sub(r"\s*\.\s*",".",dotted).rstrip(".").lower()
+            try:
+                rubric=ParsedKey.model_validate(rubric.model_dump())
+            except ValueError as exc:
+                raise HTTPException(422,"Question IDs must remain distinct in dotted form, for example 1.a.") from exc
+            raw=engine.encoded(rubric.model_dump())
+            key_id=uuid4().hex
+            conn.execute("INSERT INTO parsed_keys VALUES(?,?,?,?,?,?,?,?)",(key_id,"school-"+key_id,test["pdf_sha"],
+                         "teacher-v1",raw,engine.sha(raw.encode()),rubric.max_score,now()))
+            conn.execute("UPDATE school_tests SET published_key=?,revision=revision+1 WHERE id=?",(key_id,tid))
+            conn.execute("INSERT INTO school_test_versions VALUES(?,?,?,?)",(key_id,tid,user["id"],now()))
+        return {"key_version":key_id}

@@ -135,6 +135,8 @@ def download_page(url, destination):
 def identify_pending(client, batch, registry, job_dir, timeout, *, model=None, trace=None, lookup_key=None):
     candidates = {}
     for wid, pdf in registry["worksheets"].items():
+        if wid.startswith("school-"):
+            continue
         if not Path(pdf).is_file():
             continue
         try:
@@ -422,11 +424,46 @@ def run_api_batch(client, batch_id, registry, job_dir, workers=2, timeout=240, *
     return result
 
 
+def prepare_school_copies(remote, batch, registry, job_dir, trace):
+    """Resolve student identities and prepare each distinct published PDF once per batch."""
+    prepared = set()
+    school_items = [item for item in batch["items"] if item["state"] == "QUEUED" and item.get("school_key")]
+    for item in school_items:
+        sid, wid, key = item["submission_id"], item["worksheet_id"], item["school_key"]
+        digest = key["sha"]
+        if wid != "school-" + key["id"] or not re.fullmatch(r"school-[a-f0-9]{32}", wid) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Invalid published test key reference")
+        with track(trace, "heading", submission_id=sid, detail="Published test · local roll OCR") as step:
+            identity = remote.client.request("POST", f"/admin/school/copies/{sid}/identify")
+            if identity["identity_state"] not in ("matched", "confirmed"):
+                step.state = "failed"
+                lease = remote.claim(sid)
+                remote.client.request("POST", remote.endpoint(sid) + "/fail", json={
+                    "lease_token": lease["lease_token"], "failure_code": "ROLL_REVIEW", "error": identity["reason"]})
+                continue
+        with track(trace, "key", worksheet_id=wid, detail="Teacher-published rubric") as step:
+            pdf = job_dir / "test-keys" / (digest + ".pdf")
+            if digest not in prepared:
+                if not pdf.is_file() or runner.file_hash(pdf) != digest:
+                    download_page(key["url"], pdf)
+                    if runner.file_hash(pdf) != digest:
+                        raise ValueError("Downloaded test PDF differs from its published version")
+                prepared.add(digest)
+            registry["worksheets"][wid] = str(pdf)
+            remote.registered_keys[(wid, digest)] = key["key"]
+            remote.key_ids[(wid, digest)] = key["id"]
+            step.state = "reused"
+    if school_items:
+        return remote.client.request("GET", f"/admin/batches/{remote.batch_id}")
+    return batch
+
+
 def _run_api_batch(client, batch_id, registry, job_dir, workers, timeout, model, trace):
     started = time.monotonic()
     remote = RemoteBatch(client, batch_id, model, trace)
     registry = discover_keys(registry)
     batch = client.request("GET", f"/admin/batches/{batch_id}")
+    batch = prepare_school_copies(remote, batch, registry, job_dir, trace)
     if any(needs_heading(item) for item in batch["items"]):
         resolve_local_tool("codex")
         batch = identify_pending(client, batch, registry, job_dir, timeout, model=model, trace=trace,

@@ -118,6 +118,10 @@ class TeacherAssignments(StrictModel):
         return self
 
 
+class SchoolTeacherUpdate(TeacherAccountUpdate):
+    assignments: list[TeacherClassSubject] = Field(max_length=500)
+
+
 class PageRequest(StrictModel):
     content_type: Literal["image/jpeg", "image/png", "image/webp"]
 
@@ -136,6 +140,8 @@ class GuestPage(StrictModel):
 
 
 class GuestSubmission(StrictModel):
+    test_id: str | None = Field(default=None, min_length=1, max_length=100)
+    key_version: str | None = Field(default=None, min_length=1, max_length=100)
     center_id: str | None = Field(default=None, min_length=1, max_length=100)
     class_id: str | None = Field(default=None, min_length=1, max_length=100)
     student_name: str | None = Field(default=None, min_length=1, max_length=150)

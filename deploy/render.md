@@ -49,3 +49,12 @@ Fresh parses and imports are immutable lab attempts associated with that center 
 can be reused on other submissions from the same center. Every grade pins its rubric version, transcript version,
 prompt and applicable guidance. Changing a selection leaves previous comparison results in history. The lab
 uses separate tables and does not publish grades or replace registered rubrics.
+
+## Published tests and roll identification
+
+1. Open `/lab/school` with an admin account. Create the class, section and subject combinations. Assign teachers to their subjects and enter each section’s student names and numeric rolls. Preserve any leading zeros.
+2. Teachers open `/teacher/tests` with their own credentials. They choose an assigned course, create a test, and attach the answer-key PDF. They can reuse a saved rubric, enter one manually, or click **Generate rubric** using the server’s OpenRouter key. They review the questions and marks before publishing.
+3. Publishing the first test turns on required test selection for that center’s QR uploads. Prepare the tests needed by students before switching. A student selects class, section, subject and test and includes a labelled roll number in the top 30% of page one. Each submission keeps the rubric version selected at upload.
+4. The lab and updated desktop batch runner use the server’s English Tesseract installation to match the roll within that section. This step uses zero model tokens. An uncertain read pauses grading for that copy. Open **Roll review** in school management, inspect the crop and confirm the student. A copy previously failed for roll review returns to pending for a new batch.
+
+Run the desktop app from the updated checkout, or rebuild its executable before using published tests in a desktop batch. Existing uploads without a selected test follow their original evaluation flow.
