@@ -151,7 +151,7 @@ async function start() {
   }
   $("login").hidden = true; $("desk").hidden = false; document.body.classList.remove("signed-out");
   $("connection").hidden = config.configured;
-  $("connection").textContent = "Model calls need an OpenRouter key on the server. Saved rubrics and past attempts are available to inspect.";
+  $("connection").textContent = config.configuration_error || "Model calls need an OpenRouter key on the server.";
   $("date").value = config.latest_upload_date || new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
   await loadCopies();
 }

@@ -174,6 +174,7 @@ class LabWorker:
         start = time.perf_counter()
         result = {}
         raw = output = error = None
+        operation = "preparing worksheet inputs"
         try:
             ctx = json.loads(row["input_json"])
             stage = row["stage"]
@@ -190,7 +191,9 @@ class LabWorker:
             else:
                 prompt += "\nFrozen grading inputs:\n" + engine.encoded({
                     "rubric": ctx["rubric"], "transcript": ctx["transcript"], "teacher_guidance": ctx.get("guidance", [])})
+            operation = "calling OpenRouter"
             result = engine.call_openrouter(row["model"], prompt, images)
+            operation = "processing the model response"
             choice = result["choices"][0]
             raw = choice["message"]["content"]
             if choice.get("finish_reason") in ("length", "error", "content_filter"):
@@ -201,7 +204,7 @@ class LabWorker:
             if isinstance(exc, (ValueError, KeyError, IndexError)):
                 error = str(exc)[:850]
             else:
-                error = f"{type(exc).__name__} while preparing inputs or calling the provider."
+                error = f"{type(exc).__name__} while {operation}."
         with self.db.connect(write=True) as conn:
             conn.execute("""UPDATE lab_attempts SET status=?,elapsed=?,provider=?,generation_id=?,usage_json=?,
                 raw_output=?,output_json=?,error=? WHERE id=? AND status='running'""",
@@ -251,7 +254,8 @@ def install_lab(app, database, storage, admin, worker):
         with database.connect() as conn:
             latest = conn.execute("""SELECT MAX(submission_date) AS day FROM submissions
                                      WHERE center_id=? AND status<>'UPLOADING'""", (user["center_id"],)).fetchone()["day"]
-        return {"models": engine.MODELS, "configured": bool(os.getenv("OPENROUTER_API_KEY")),
+        config_error = engine.openrouter_config_error()
+        return {"models": engine.MODELS, "configured": config_error is None, "configuration_error": config_error,
                 "crop_percent": engine.CROP_PERCENT, "latest_upload_date": latest}
 
     @app.post("/lab/api/open/{submission_id}")
@@ -474,8 +478,9 @@ def install_lab(app, database, storage, admin, worker):
                 raise HTTPException(409,"Use local roll recognition for a published test.")
             if pinned and body.stage in ("transcribe","grade") and pinned["identity_state"] not in ("confirmed","matched"):
                 raise HTTPException(409,"Resolve this student's roll number before evaluating.")
-            if not os.getenv("OPENROUTER_API_KEY"):
-                raise HTTPException(503, "Configure OPENROUTER_API_KEY on the service to run models.")
+            config_error = engine.openrouter_config_error()
+            if config_error:
+                raise HTTPException(503, config_error)
             try:
                 fx = rubric_metrics.exchange_rate()
             except ValueError as exc:

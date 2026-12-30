@@ -216,6 +216,16 @@ class SchoolTests(unittest.TestCase):
             for sid,student in [(before,old),(manually,replacement)]:
                 self.assertEqual(conn.execute("SELECT student_id FROM submissions WHERE id=?",(sid,)).fetchone()["student_id"], student)
 
+    def test_teacher_sees_provider_status_without_provider_body(self):
+        self.publish()
+        response = httpx.Response(402, json={"error":{"message":"private-provider-detail"}})
+        with patch("backend.lab_engine.httpx.post", return_value=response), \
+                self.assertLogs("backend.school", level="WARNING") as logs:
+            result = self.req("POST", self.base + "/parse", {"revision":2}, 502)
+        self.assertIn("OpenRouter returned HTTP 402", result["detail"])
+        self.assertNotIn("private-provider-detail", result["detail"])
+        self.assertNotIn("private-provider-detail", " ".join(logs.output))
+
     def test_teacher_can_generate_with_each_lab_model(self):
         self.publish()
         menu = self.req("GET", "/teacher/web/tests")

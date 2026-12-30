@@ -5,7 +5,7 @@ import csv
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
-import os
+import logging
 from pathlib import Path
 import re
 import subprocess
@@ -428,8 +428,9 @@ def install_school(app, database, storage, admin, teacher, writer):
         model = body.model
         if model not in engine.MODELS:
             raise HTTPException(422,"Choose a rubric model from the available list.")
-        if not os.getenv("OPENROUTER_API_KEY"):
-            raise HTTPException(503,"Configure the server's OpenRouter key or enter the rubric manually.")
+        config_error = engine.openrouter_config_error()
+        if config_error:
+            raise HTTPException(503,config_error)
         try:
             fx = rubric_metrics.exchange_rate()
         except ValueError as exc:
@@ -478,6 +479,9 @@ def install_school(app, database, storage, admin, teacher, writer):
                 conn.execute("UPDATE school_tests SET parse_started=NULL WHERE id=? AND revision=?",(tid,body.revision+1))
             if isinstance(exc,HTTPException):
                 raise
+            if isinstance(exc,engine.OpenRouterError):
+                logging.getLogger(__name__).warning("Teacher rubric %s (%s): %s",event_id,model,exc)
+                raise HTTPException(502,str(exc)) from None
             raise HTTPException(502,"Rubric generation failed. Reopen the test to retry or edit manually.") from exc
         return {"generated":True}
 

@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -81,6 +82,40 @@ class LabPilotTests(unittest.TestCase):
 
     def upload(self):
         self.request("POST","/lab/api/sources",params={"title":self.key["worksheet_title"]},content=self.pdf)
+
+    def test_transcription_trims_key_and_reports_local_errors_safely(self):
+        result = httpx.Response(200, json={"choices":[{"message":{"content":"1. Five"}}]})
+        model = "moonshotai/kimi-k3"
+        with patch.dict(os.environ, OPENROUTER_API_KEY='  "synthetic-test-key"\r\n'), \
+                patch("backend.lab_engine.httpx.post", return_value=result) as post:
+            self.queue("transcribe", model)
+            self.worker.process_one()
+            self.assertEqual(self.state()["attempts"][0]["status"], "done")
+            self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer synthetic-test-key")
+            self.assertEqual(len(post.call_args.kwargs["json"]["messages"][0]["content"]), 3)
+        for target, expected in [
+            ("backend.lab_engine.httpx.post", "could not send the OpenRouter request"),
+            ("backend.lab_engine.read_object", "preparing worksheet inputs"),
+        ]:
+            aid = self.queue("transcribe", model)
+            with patch(target, side_effect=httpx.LocalProtocolError("private-header-detail")):
+                self.worker.process_one()
+            attempt = next(a for a in self.state()["attempts"] if a["id"] == aid)
+            self.assertIn(expected, attempt["error"])
+            self.assertNotIn("private-header-detail", attempt["error"])
+            self.assertIsNone(attempt["usage"])
+
+    def test_malformed_key_is_rejected_before_queueing(self):
+        for value in ["  ", "test-key\nsecond-line", "Bearer test-key", "test-key\u200b"]:
+            with self.subTest(value=value), patch.dict(os.environ, OPENROUTER_API_KEY=value):
+                config = self.request("GET", "/lab/api/config")
+                self.assertFalse(config["configured"])
+                self.assertNotIn("test-key", config["configuration_error"])
+                r = self.client.post(self.url+"/attempts", headers=self.headers, json={
+                    "stage":"transcribe","model":"moonshotai/kimi-k3","request_id":str(uuid4()),"revision":0})
+                self.assertEqual(r.status_code, 503)
+                self.assertEqual(r.json()["detail"], config["configuration_error"])
+        self.assertEqual(self.state()["attempts"], [])
 
     def test_four_manual_steps_compare_and_pin_versions(self):
         self.upload()

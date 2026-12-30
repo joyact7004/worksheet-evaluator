@@ -129,17 +129,54 @@ def stage_prompt(stage):
     return prompt + "\nReturn a single JSON object matching this schema:\n" + encoded(schema)
 
 
+class OpenRouterError(ValueError):
+    """An error safe to show without exposing request headers or worksheet content."""
+
+
+def openrouter_key():
+    key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if len(key) >= 2 and key[0] in ("'", '"') and key[-1] == key[0]:
+        key = key[1:-1].strip()
+    if not key:
+        raise OpenRouterError("Set OPENROUTER_API_KEY on the service to run models.")
+    if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", key):
+        raise OpenRouterError("Invalid OPENROUTER_API_KEY format. In Render, enter the API token alone on one line, without a Bearer prefix.")
+    return key
+
+
+def openrouter_config_error():
+    try:
+        openrouter_key()
+    except OpenRouterError as exc:
+        return str(exc)
+    return None
+
+
 def call_openrouter(model, prompt, images):
+    key = openrouter_key()
     parts = [{"type": "text", "text": prompt}]
     for data in images:
         parts.append({"type": "image_url", "image_url": {
             "url": "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")}})
     body = {"model": model, "messages": [{"role": "user", "content": parts}],
             "provider": {"allow_fallbacks": False}, "stream": False}
-    response = httpx.post("https://openrouter.ai/api/v1/chat/completions", json=body,
-                          headers={"Authorization": "Bearer " + os.environ["OPENROUTER_API_KEY"]}, timeout=180)
+    try:
+        response = httpx.post("https://openrouter.ai/api/v1/chat/completions", json=body,
+                              headers={"Authorization": "Bearer " + key}, timeout=180)
+    except httpx.LocalProtocolError:
+        raise OpenRouterError("The HTTP client could not send the OpenRouter request (LocalProtocolError). Check the service's outbound headers and proxy configuration.") from None
+    except httpx.RequestError as exc:
+        raise OpenRouterError(f"The OpenRouter request failed at the HTTP client ({type(exc).__name__}).") from None
     if response.is_error:
-        raise ValueError(f"OpenRouter returned HTTP {response.status_code}. Check model access, credit and limits.")
+        hint = {
+            401: "Check that the API key is valid and enabled.",
+            402: "Check available credits and the spending limit on the key.",
+            403: "Check permissions and restrictions on this key and model.",
+            429: "The request was rate limited.",
+            502: "The model provider failed to return a valid response.",
+            503: "No provider is available for the selected routing settings.",
+        }.get(response.status_code, "Check the model and request settings.")
+        raise OpenRouterError(f"OpenRouter returned HTTP {response.status_code}. {hint}")
     return response.json()
 
 
