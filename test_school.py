@@ -379,10 +379,14 @@ class SchoolTests(unittest.TestCase):
         self.assertNotIn("private-provider-detail", result["detail"])
         self.assertNotIn("private-provider-detail", " ".join(logs.output))
 
-    def test_teacher_can_generate_with_each_lab_model(self):
+    def test_teacher_can_generate_with_each_rubric_model(self):
         self.publish()
         menu = self.req("GET", "/teacher/web/tests")
-        self.assertEqual(menu["models"], lab_engine.MODELS)
+        self.assertEqual(menu["models"], {
+            **lab_engine.MODELS,
+            "moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro",
+            "openai/gpt-6.2-astra": "GPT-6.2 Astra",
+        })
         self.assertEqual(menu["default_model"], "openai/gpt-6-luna")
         result = {"choices": [{"message": {"content": json.dumps(self.fixture.key)}}]}
         with patch("backend.lab_engine.call_openrouter", return_value=result) as provider:

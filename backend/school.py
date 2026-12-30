@@ -24,6 +24,11 @@ from .security import now
 
 HERE = Path(__file__).parent
 DEFAULT_RUBRIC_MODEL = "openai/gpt-6-luna"
+TEACHER_RUBRIC_MODELS = {
+    **engine.MODELS,
+    "moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro",
+    "openai/gpt-6.2-astra": "GPT-6.2 Astra",
+}
 COURSES = """SELECT c.id,c.class_id,c.subject,c.active,s.grade,s.section,s.center_id
              FROM school_courses c JOIN school_sections s ON s.class_id=c.class_id"""
 TEACHES = """EXISTS (SELECT 1 FROM teacher_class_subjects m WHERE m.class_id=c.class_id
@@ -75,7 +80,7 @@ class Revision(StrictModel):
 
 
 class RubricGeneration(Revision):
-    model: str = DEFAULT_RUBRIC_MODEL
+    model: str = Field(default=DEFAULT_RUBRIC_MODEL, json_schema_extra={"enum": list(TEACHER_RUBRIC_MODELS)})
 
 
 class KeyPDF(Revision):
@@ -403,7 +408,7 @@ def install_school(app, database, storage, admin, teacher, writer):
             tests=[dict(r) for r in conn.execute("""SELECT t.id,t.title,t.course_id,t.published_key FROM school_tests t
                 JOIN school_courses c ON c.id=t.course_id JOIN school_sections s ON s.class_id=c.class_id
                 WHERE c.active=1 AND s.center_id=? AND """+TEACHES+" ORDER BY t.created_at DESC",args)]
-        return {"courses":courses,"tests":tests,"models":engine.MODELS,"default_model":DEFAULT_RUBRIC_MODEL}
+        return {"courses":courses,"tests":tests,"models":TEACHER_RUBRIC_MODELS,"default_model":DEFAULT_RUBRIC_MODEL}
 
     @app.post("/teacher/web/tests",status_code=201)
     def create_test(body: NewTest,user=Depends(writer)):
@@ -467,7 +472,7 @@ def install_school(app, database, storage, admin, teacher, writer):
     @app.post("/teacher/web/tests/{tid}/parse")
     def parse(tid: str,body: RubricGeneration,user=Depends(writer)):
         model = body.model
-        if model not in engine.MODELS:
+        if model not in TEACHER_RUBRIC_MODELS:
             raise HTTPException(422,"Choose a rubric model from the available list.")
         config_error = engine.openrouter_config_error()
         if config_error:
