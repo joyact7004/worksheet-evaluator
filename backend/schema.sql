@@ -69,6 +69,13 @@ CREATE TABLE IF NOT EXISTS submission_pages (
     byte_size INTEGER,
     PRIMARY KEY (submission_id, page_number)
 );
+CREATE TABLE IF NOT EXISTS submission_page_rotations (
+    submission_id TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    applied_rotation_degrees INTEGER NOT NULL CHECK (applied_rotation_degrees IN (90, 180, 270)),
+    PRIMARY KEY (submission_id, page_number),
+    FOREIGN KEY (submission_id, page_number) REFERENCES submission_pages(submission_id, page_number) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS batch_jobs (
     id TEXT PRIMARY KEY,
     center_id TEXT NOT NULL REFERENCES centers(id),

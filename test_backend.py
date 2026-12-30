@@ -74,6 +74,33 @@ class BackendWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
+    def test_guest_upload_persists_applied_rotation_for_each_page(self):
+        from io import BytesIO
+        from PIL import Image
+
+        # The browser bakes its clockwise turn into the submitted image bytes.
+        image = Image.new("RGB", (5, 3), "white")
+        image.putpixel((0, 0), (255, 0, 0))
+        rotated = BytesIO()
+        image.transpose(Image.Transpose.ROTATE_270).save(rotated, "PNG")
+        page = {"content_type":"image/png", "data":base64.b64encode(rotated.getvalue()).decode(),
+                "applied_rotation_degrees":90}
+        payload = {"center_id":"c","pages":[page,{"content_type":"image/png","data":base64.b64encode(IMAGE).decode()}]}
+        with patch("httpx.put", side_effect=lambda url, headers, content, timeout:
+                   self.client.put(url, headers=headers, content=content)) as put:
+            bad = self.client.post("/public/submissions",json={**payload,"pages":[{**page,"applied_rotation_degrees":45}]})
+            self.assertEqual(bad.status_code,422)
+            put.assert_not_called()
+            response = self.client.post("/public/submissions",json=payload)
+        self.assertEqual(response.status_code,201,response.text)
+        sid = response.json()["submission_id"]
+        saved = self.client.get("/admin/submissions/"+sid,headers=self.login("admin")).json()["pages"]
+        self.assertEqual([p["applied_rotation_degrees"] for p in saved],[90,0])
+        with Image.open(BytesIO(self.client.get(saved[0]["url"]).content)) as reopened:
+            self.assertEqual(reopened.size,(3,5))
+            self.assertEqual(reopened.getpixel((2,0)),(255,0,0))
+        self.assertEqual(self.client.get(saved[1]["url"]).content,IMAGE)
+
     def test_student_submissions_accept_more_than_ten_pages(self):
         pages = [{"content_type": "image/png", "data": base64.b64encode(IMAGE).decode("ascii")}
                  for _ in range(12)]

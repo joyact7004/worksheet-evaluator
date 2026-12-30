@@ -146,9 +146,12 @@ def create_app(settings=None):
     def download_urls(conn, submission_id):
         return [{
             "page_number": row["page_number"], "content_type": row["content_type"],
+            "applied_rotation_degrees": row["applied_rotation_degrees"],
             "url": storage.download_url(row["object_key"]),
         } for row in conn.execute(
-            "SELECT page_number,object_key,content_type FROM submission_pages WHERE submission_id=? ORDER BY page_number",
+            """SELECT p.page_number,p.object_key,p.content_type,COALESCE(r.applied_rotation_degrees,0) AS applied_rotation_degrees
+               FROM submission_pages p LEFT JOIN submission_page_rotations r USING(submission_id,page_number)
+               WHERE p.submission_id=? ORDER BY p.page_number""",
             (submission_id,),
         ).fetchall()]
 
@@ -403,7 +406,7 @@ def create_app(settings=None):
                 response.raise_for_status()
             except httpx.HTTPError as exc:
                 raise HTTPException(502, "Image upload failed. Please retry.") from exc
-            objects.append((n, key, page.content_type, len(data)))
+            objects.append((n, key, page.content_type, len(data), page.applied_rotation_degrees))
         with database.connect(write=True) as conn:
             if not test and not body.class_id:
                 conn.execute("INSERT INTO classes(id,center_id,name) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
@@ -424,9 +427,12 @@ def create_app(settings=None):
                     "SELECT roll,student_id FROM school_roster WHERE class_id=? AND active=1",(class_id,))}
                 conn.execute("""INSERT INTO school_copies(submission_id,test_id,key_id,roster_json,identity_state)
                                 VALUES(?,?,?,?,'pending')""",(sid,test["id"],test["published_key"],canonical(roster)))
-            for n, key, content_type, size in objects:
+            for n, key, content_type, size, rotation in objects:
                 conn.execute("""INSERT INTO submission_pages(submission_id,page_number,object_key,content_type,byte_size)
                                 VALUES(?,?,?,?,?)""", (sid, n, key, content_type, size))
+                if rotation:
+                    conn.execute("""INSERT INTO submission_page_rotations(submission_id,page_number,applied_rotation_degrees)
+                                    VALUES(?,?,?)""", (sid, n, rotation))
         return {"submission_id": sid, "status": "PENDING"}
 
     @app.put("/student/submissions/{submission_id}/pages/{page_number}")

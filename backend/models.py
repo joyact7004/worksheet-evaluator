@@ -137,6 +137,7 @@ class SubmissionRequest(StrictModel):
 class GuestPage(StrictModel):
     content_type: Literal["image/jpeg", "image/png", "image/webp"]
     data: str = Field(min_length=1, max_length=22000000)
+    applied_rotation_degrees: Literal[0, 90, 180, 270] = 0
 
 
 class GuestSubmission(StrictModel):

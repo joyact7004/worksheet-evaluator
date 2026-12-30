@@ -23,6 +23,14 @@ dialog{width:min(94vw,650px);max-height:94dvh;border:1px solid var(--border);bor
 .message{margin:15px 0 0;border-radius:12px;padding:12px 14px;font-size:.86rem;background:var(--lavender);color:var(--primary-dark);overflow-wrap:anywhere}.message.error{background:#FFF0F0;color:var(--danger);border:1px solid #F4D6D8}.message:empty{display:none} .progress-area{background:var(--bg);border-radius:12px;padding:12px;margin-top:14px}.progress-top{display:flex;justify-content:space-between;gap:8px;font-size:.85rem;color:var(--primary-dark);font-weight:650;margin-bottom:7px}.progress-track{height:8px;border-radius:8px;background:#d7e3f6;overflow:hidden}.progress-fill{height:100%;background:var(--primary);border-radius:8px;width:0;transition:width .15s}.progress-fill.indeterminate{width:38%;animation:working 1.25s ease-in-out infinite}@keyframes working{0%{transform:translateX(-100%)}100%{transform:translateX(280%)}}
 .success{text-align:center;padding:32px 4px 10px}.success-mark{display:grid;place-items:center;width:78px;height:78px;background:var(--mint);color:var(--green);font-size:2.4rem;font-weight:700;border-radius:26px;margin:0 auto 18px}.success p{margin-top:10px}.success .summary{text-align:left;margin-top:22px;background:var(--mint);color:var(--green)}.success .summary span{color:var(--green)}.success .summary-icon{background:#D2EADC;color:var(--green)}
 .footer{font-size:.78rem;text-align:center;color:var(--muted);margin-top:18px} @media(max-width:360px){.shell{padding:16px 12px}.panel{padding:18px;border-radius:19px}.steps{gap:5px}.steps li{font-size:.75rem;gap:4px}.step-number{width:23px;height:23px}.brand-context{font-size:.72rem}} @media(min-width:700px){.shell{margin:28px auto;padding:24px 18px}.panel{padding:28px}} @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}.progress-fill.indeterminate{width:65%}}
+.photo-preview,.dialog-frame{container-type:size;overflow:hidden;background:#eef3fa}
+.photo-preview{height:140px}.photo:only-child .photo-preview{height:190px}
+.dialog-frame{position:relative;height:min(65dvh,680px);border-radius:11px}
+:is(.photo-preview,.dialog-frame) img,.photo:only-child .photo-preview img{position:absolute;left:50%;top:50%;width:100%;height:100%;max-height:none;object-fit:contain;transform:translate(-50%,-50%) rotate(var(--page-rotation,0deg))}
+:is(.photo-preview,.dialog-frame) img.sideways,.photo:only-child .photo-preview img.sideways{width:100cqh;height:100cqw}
+.photo-caption{display:flex;align-items:center;justify-content:space-between;gap:8px}.photo-caption h2{margin:0}
+.rotate-photo{display:grid;place-items:center;flex:0 0 44px;width:44px;height:44px;padding:0;border:0;border-radius:10px;background:var(--lavender);color:var(--primary-dark);font:24px/1 "Segoe UI Symbol",sans-serif}
+.rotate-photo:hover:not(:disabled){background:#dae7fa}.rotate-photo:disabled{opacity:.55}
 </style>
 <link rel="stylesheet" href="/lab/assets/workspace.css">
 </head>
@@ -49,7 +57,7 @@ dialog{width:min(94vw,650px);max-height:94dvh;border:1px solid var(--border);bor
 <button id="retry-center" type="button" class="btn secondary" hidden>Retry connection</button>
 </article>
 </main>
-<dialog id="photo-dialog" aria-labelledby="photo-dialog-title"><h2 id="photo-dialog-title">Worksheet photo</h2><img id="large-preview" alt=""><button id="close-preview" type="button" class="btn secondary">Close preview</button></dialog>
+<dialog id="photo-dialog" aria-labelledby="photo-dialog-title"><div class="photo-caption"><h2 id="photo-dialog-title">Worksheet photo</h2><button type="button" id="rotate-preview" class="rotate-photo" aria-label="Rotate page clockwise" title="Rotate 90° clockwise">↻</button></div><div class="dialog-frame"><img id="large-preview" alt=""></div><button id="close-preview" type="button" class="btn secondary">Close preview</button></dialog>
 <script>
 const $ = id => document.getElementById(id);
 let center = new URLSearchParams(location.search).get('center');
@@ -102,6 +110,32 @@ async function init() {
 }
 function readFile(file) { return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=()=>reject(Error('Could not read a photo. Please retake it.'));reader.readAsDataURL(file);}); }
 function openCamera(index=null) { replaceIndex=index; $('images').click(); }
+function orientPreview(img, degrees) {
+  img.style.setProperty('--page-rotation', degrees+'deg');
+  img.classList.toggle('sideways', degrees % 180 !== 0);
+}
+async function uploadPage(photo, number) {
+  let blob=photo.file;
+  if(photo.rotation) {
+    const image=new Image(), canvas=document.createElement('canvas');
+    try {
+      image.src=photo.url;await image.decode();
+      const width=image.naturalWidth,height=image.naturalHeight,sideways=photo.rotation%180!==0;
+      canvas.width=sideways?height:width;canvas.height=sideways?width:height;
+      const ctx=canvas.getContext('2d');
+      ctx.translate(canvas.width/2,canvas.height/2);
+      ctx.rotate(photo.rotation*Math.PI/180);
+      ctx.drawImage(image,-width/2,-height/2);
+      blob=await new Promise(resolve=>canvas.toBlob(resolve,photo.file.type,0.95));
+      if(!blob||!blob.size)throw Error();
+    } catch {
+      throw Error('Could not prepare the rotated photo for page '+number+'. Please retake that page and try again.');
+    } finally {
+      canvas.width=canvas.height=0;
+    }
+  }
+  return {content_type:blob.type,data:await readFile(blob),applied_rotation_degrees:photo.rotation};
+}
 function renderPhotos() {
   const preview=$('preview'); preview.replaceChildren();
   photos.forEach((photo,index)=>{
@@ -109,11 +143,28 @@ function renderPhotos() {
     item.className='photo'; info.className='photo-info'; actions.className='photo-actions';
     img.src=photo.url;img.alt='Worksheet page '+(index+1);caption.textContent='Page '+(index+1);
     inspect.type='button';inspect.className='photo-preview';inspect.setAttribute('aria-label','Inspect page '+(index+1));inspectLabel.textContent='View photo';inspect.append(img,inspectLabel);
-    inspect.onclick=()=>{$('large-preview').src=photo.url;$('large-preview').alt=img.alt;$('photo-dialog-title').textContent='Worksheet page '+(index+1);$('photo-dialog').showModal();};
+    const captionRow=document.createElement('div'),rotate=document.createElement('button');
+    captionRow.className='photo-caption';rotate.className='rotate-photo';rotate.type='button';rotate.textContent='↻';
+    rotate.title='Rotate 90° clockwise';rotate.setAttribute('aria-label','Rotate page '+(index+1)+' 90° clockwise');
+    orientPreview(img,photo.rotation);
+    const turn=()=>{
+      if(uploading)return;
+      photo.rotation=(photo.rotation+90)%360;
+      orientPreview(img,photo.rotation);
+      if($('photo-dialog').open)orientPreview($('large-preview'),photo.rotation);
+    };
+    rotate.onclick=turn;captionRow.append(caption,rotate);
+    inspect.onclick=()=>{
+      const large=$('large-preview');
+      large.src=photo.url;large.alt=img.alt;orientPreview(large,photo.rotation);
+      $('photo-dialog-title').textContent=img.alt;
+      $('rotate-preview').setAttribute('aria-label',rotate.getAttribute('aria-label'));
+      $('rotate-preview').onclick=turn;$('photo-dialog').showModal();
+    };
     retake.type=remove.type='button';retake.textContent='Retake';remove.textContent='Remove';remove.className='remove';
     retake.setAttribute('aria-label','Retake page '+(index+1));remove.setAttribute('aria-label','Remove page '+(index+1));
     retake.onclick=()=>openCamera(index);remove.onclick=()=>{URL.revokeObjectURL(photo.url);photos.splice(index,1);renderPhotos();};
-    actions.append(retake,remove);info.append(caption,actions);item.append(inspect,info);preview.append(item);
+    actions.append(retake,remove);info.append(captionRow,actions);item.append(inspect,info);preview.append(item);
   });
   const count=photos.length;
   $('preview-area').hidden=!count; $('capture-hero').classList.toggle('compact',count>0);
@@ -142,9 +193,10 @@ function upload(payload) {
 }
 $('scan').onclick=()=>openCamera();
 $('close-preview').onclick=()=>$('photo-dialog').close();
+$('photo-dialog').onclose=()=>{$('rotate-preview').onclick=null;$('large-preview').removeAttribute('src');};
 $('images').onchange=()=>{ const file=$('images').files[0]; $('images').value=''; if(!file) return;
   if(!['image/jpeg','image/png','image/webp'].includes(file.type)){message('Please capture a JPEG, PNG or WebP photo.',true);return;}
-  const next={file,url:URL.createObjectURL(file)};
+  const next={file,url:URL.createObjectURL(file),rotation:0};
   if(replaceIndex!==null&&photos[replaceIndex]){URL.revokeObjectURL(photos[replaceIndex].url);photos[replaceIndex]=next;}else{photos.push(next);}
   replaceIndex=null;message('');renderPhotos();
 };
@@ -156,7 +208,7 @@ $('submit').onclick=async()=>{
   try {
     const count=photos.length;
     const pages=[];
-    for(const photo of photos) pages.push({content_type:photo.file.type,data:await readFile(photo.file)});
+    for(const [index,photo] of photos.entries()) pages.push(await uploadPage(photo,index+1));
     await upload({center_id:center,pages,...(managed?{test_id:selected.id,class_id:selected.class_id,key_version:selected.key_version}:{})});
     setProgress(100,'Upload complete');$('success-details').textContent=count+(count===1?' page submitted':' pages submitted');
     photos.forEach(p=>URL.revokeObjectURL(p.url));photos=[];renderPhotos();setStep(2);
