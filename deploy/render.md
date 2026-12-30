@@ -59,6 +59,8 @@ uses separate tables and does not publish grades or replace registered rubrics.
 
 Run the desktop app from the updated checkout, or rebuild its executable before using published tests in a desktop batch. Existing uploads without a selected test follow their original evaluation flow.
 
+**Local OCR errors.** In the Lab or **School management → Roll review**, the result shows an error code, the cause, and what to do next. A timeout, missing executable or English data, engine failure, or page retrieval error enables **Retry local OCR**. A retry reads the same stored first-page header and uses zero model tokens. Older generic failures show `OCR_LEGACY_FAILURE` until an administrator retries. A missing, ambiguous, low-confidence, or unregistered roll requires roster review.
+
 ### Benchmarking a teacher-prepared rubric
 
 After a teacher generates and publishes a rubric, open a submission for that test in the lab and choose **Export benchmark HTML**. **Lab experiment** lists model calls made during that experiment. **Teacher rubric setup** shows the recorded preparation attempts associated with the published version, including retries, elapsed time for PDF processing and generation, provider request time, and reported tokens and cost converted to INR at the rate saved with each call.

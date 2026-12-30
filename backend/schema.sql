@@ -246,6 +246,10 @@ CREATE TABLE IF NOT EXISTS school_copies (
     key_id TEXT NOT NULL REFERENCES parsed_keys(id), roster_json TEXT NOT NULL, identity_state TEXT NOT NULL,
     detected_roll TEXT, reason TEXT, resolved_by TEXT, resolved_at TEXT
 );
+CREATE TABLE IF NOT EXISTS school_roll_diagnostics (
+    submission_id TEXT PRIMARY KEY REFERENCES school_copies(submission_id) ON DELETE CASCADE,
+    ocr_attempt_id TEXT NOT NULL, ocr_code TEXT
+);
 CREATE TABLE IF NOT EXISTS school_test_versions (
     key_id TEXT PRIMARY KEY REFERENCES parsed_keys(id), test_id TEXT NOT NULL REFERENCES school_tests(id),
     published_by TEXT NOT NULL REFERENCES users(id), published_at TEXT NOT NULL

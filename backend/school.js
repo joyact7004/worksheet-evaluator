@@ -177,18 +177,30 @@ function review(){
   const right=panel("First-page header",el("p","Choose a submission to inspect its header and section roster.","note"));
   const select=async sid=>{
     const row=data.reviews.find(r=>r.submission_id===sid);
-    const blob=await api("/admin/school/copies/"+sid+"/crop","GET",undefined,true);
-    if(cropURL)URL.revokeObjectURL(cropURL);cropURL=URL.createObjectURL(blob);
-    const img=el("img",undefined,"crop");img.src=cropURL;img.alt="First-page header for roll verification";
+    const preview=el("div");
     const roster=data.students.filter(s=>s.class_id===row.class_id);
     const student=dropdown(roster.map(s=>[s.student_id,s.roll+" · "+s.name]),"Choose the student shown");
-    right.replaceChildren(el("h2",row.title),el("p",row.class_name),img,el("p",row.reason||"Identity pending."),
-      ...(row.identity_state==="pending" ? [btn("Read roll with local OCR",async()=>{const r=await api("/admin/school/copies/"+sid+"/identify","POST",{});message(r.reason||"Roll matched.");await load();})] : []),
+    const issue=row.ocr_error;
+    right.replaceChildren(el("h2",row.title),el("p",row.class_name),preview,
+      el("p",issue ? issue.code+" · "+issue.message+" "+issue.action : row.reason||"Identity pending."),
+      ...(row.identity_state==="pending" || row.retry_token ? [btn(row.retry_token?"Retry local OCR":"Read roll with local OCR",async()=>{
+        const query=row.retry_token?"?retry_of="+encodeURIComponent(row.retry_token):"";
+        const r=await api("/admin/school/copies/"+sid+"/identify"+query,"POST",{});
+        message(r.ocr_error?r.ocr_error.code+" · "+r.reason+" "+r.ocr_error.action:"Roll matched.",Boolean(r.ocr_error));
+        await load();
+      })] : []),
       field("Confirm student from section roster",student),btn("Confirm identity",async()=>{
         if(!student.value)throw Error("Select the student whose roll appears in the header.");
         await api("/admin/school/copies/"+sid+"/confirm","POST",{roll:roster.find(s=>s.student_id===student.value).roll, student_id:student.value});
         message("Identity confirmed.");await load();
       },true));
+    try{
+      const blob=await api("/admin/school/copies/"+sid+"/crop","GET",undefined,true);
+      if(!preview.isConnected)return;
+      if(cropURL)URL.revokeObjectURL(cropURL);cropURL=URL.createObjectURL(blob);
+      const img=el("img",undefined,"crop");img.src=cropURL;img.alt="First-page header for roll verification";
+      preview.append(img);
+    }catch(error){preview.textContent=error.message;}
   };
   layout(panel("Identity queue",rows(data.reviews.map(v=>[v.submission_id,v.title+" · "+v.class_name+" · "+v.identity_state]),select,"No pending roll checks.")),right);
 }

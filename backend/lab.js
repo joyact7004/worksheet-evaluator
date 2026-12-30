@@ -45,6 +45,7 @@ async function api(path, options = {}) {
   if (!r.ok) {
     if (r.status === 401 && token) signOut();
     const data = await r.json().catch(() => ({}));
+    if (data.ocr_error) throw Error(data.ocr_error.message + " " + data.ocr_error.action);
     throw Error(typeof data.detail === "string" ? data.detail : "Request failed (" + r.status + ").");
   }
   if (options.blob) return r.blob();
@@ -81,6 +82,7 @@ function resultView(output) {
   const box = node("div");
   if(output.identity_state){
     box.append(node("p",output.test),node("p",[output.identity_state,output.detected_roll,output.student_name].filter(Boolean).join(" · ")));
+    if(output.ocr_error)box.append(node("p",output.ocr_error.code+" · "+output.ocr_error.action,"hint"));
     return box;
   }
   if (typeof output === "string") { box.append(node("pre", output, "out")); return box; }
@@ -262,12 +264,19 @@ function render(){
   const localRoll=Boolean(state.school && stage==="identify");
   if(localRoll)options($("model"),[["local","Local OCR · section roster"]]);
   $("model").disabled=localRoll;
+  $("run").textContent=localRoll && state.school.retry_token ? "Retry local OCR" : "Run this step";
   $("run").disabled = busy || !config.configured || (stage==="rubric" && !currentSource()?.page_count) ||
     (stage==="grade" && !(selected.rubric && selected.transcribe));
   $("runHint").textContent = "Runs only "+names[stage].toLowerCase()+". Choose another model here to compare the same inputs.";
   if(localRoll){
-    $("run").disabled=busy;
-    $("runHint").textContent="The selected test supplies the key. Only the roll number is read, at ₹0 model cost.";
+    const issue=state.school.ocr_error;
+    $("run").disabled=busy || (state.school.identity_state==="review" && !state.school.retry_token);
+    $("runHint").textContent=issue ? issue.code+" · "+issue.message+" "+issue.action :
+      "The selected test supplies the key. Only the roll number is read, at ₹0 model cost.";
+    if(issue){
+      const review=node("a","Open Roll review","ws-action");
+      review.href="/lab/school#roll-review";$("input").append(review);
+    }
   }else if(state.school && ["grade","transcribe"].includes(stage) && !["matched","confirmed"].includes(state.school.identity_state)){
     $("run").disabled=true;$("runHint").textContent="Identify the student or confirm the roll in Class & teacher management.";
   }
@@ -322,7 +331,10 @@ $("run").onclick=safe(async()=>{
   const id=runId, signature=[id,stage,$("model").value,state.revision].join("|");
   if(pendingClick?.signature!==signature)pendingClick={signature,key:crypto.randomUUID()};
   try{
-    if(state.school && stage==="identify")await api(base()+"/roll",{method:"POST"});
+    if(state.school && stage==="identify"){
+      const retry=state.school.retry_token;
+      await api(base()+"/roll"+(retry?"?retry_of="+encodeURIComponent(retry):""),{method:"POST"});
+    }
     else await api(base()+"/attempts",{method:"POST",json:{stage,model:$("model").value,revision:state.revision,request_id:pendingClick.key}});
     pendingClick=null;
   }finally{

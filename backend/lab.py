@@ -64,6 +64,10 @@ def public_attempt(row):
     data = dict(row)
     for k in ("input_json", "output_json", "usage_json"):
         data[k[:-5]] = json.loads(data.pop(k) or "null")
+    output = data["output"]
+    if data["model"] == "Local roll OCR" and isinstance(output, dict) and output.get("identity_state") == "review" and "ocr_error" not in output:
+        diagnostic = school.identity_result({**output, "ocr_code":None, "ocr_attempt_id":None})
+        output["ocr_error"] = diagnostic["ocr_error"]
     # Only stable source identifiers and model inputs relevant to comparing versions go to the UI.
     ctx = data["input"]
     data["input"] = {k: ctx[k] for k in ("crop_percent", "page_count", "rubric_ref", "transcript_ref",
@@ -287,7 +291,7 @@ def install_lab(app, database, storage, admin, worker):
             attempts = [public_attempt(r) for r in conn.execute(
                 "SELECT * FROM lab_attempts WHERE run_id=? ORDER BY created_at,id", (rid,)).fetchall()]
             pinned=school.pinned_copy(conn,run["submission_id"])
-            managed={k:pinned[k] for k in ("identity_state","detected_roll","reason","key_id")} if pinned else None
+            managed={**school.identity_result(pinned),"key_id":pinned["key_id"]} if pinned else None
             ref = sel.get("rubric","")
             setup_key = pinned["key_id"] if pinned else (ref[11:] if ref.startswith("registered:") else None)
             setup = rubric_metrics.recorded_setup(conn, setup_key, user["center_id"]) if setup_key else None
@@ -324,11 +328,11 @@ def install_lab(app, database, storage, admin, worker):
                         media_type="image/jpeg", headers=NO_STORE)
 
     @app.post("/lab/api/runs/{rid}/roll")
-    def local_roll(rid: str,user=Depends(admin)):
+    def local_roll(rid: str,response: Response,retry_of: str | None=None,user=Depends(admin)):
         with database.connect() as conn:
             run=run_row(conn,rid,user)
         start=time.perf_counter()
-        result=school.resolve_identity(database,storage,run["submission_id"],user)
+        result=school.resolve_identity(database,storage,run["submission_id"],user,retry_of=retry_of)
         with database.connect(write=True) as conn:
             run=run_row(conn,rid,user,lock=True)
             pinned=school.pinned_copy(conn,run["submission_id"])
@@ -336,13 +340,15 @@ def install_lab(app, database, storage, admin, worker):
                                     WHERE s.id=?""",(run["submission_id"],)).fetchone()
             result.update(student_name=student["name"],test=student["worksheet_title"],matching_pdf_hashes=[pinned["pdf_sha256"]])
             success=result["identity_state"] in ("matched","confirmed")
-            marker="roll:"+result["identity_state"]+":"+(result["detected_roll"] or "")
+            marker="roll:"+ (result["ocr_attempt_id"] or result["identity_state"]+":"+(result["detected_roll"] or ""))
             conn.execute("""INSERT INTO lab_attempts(id,run_id,request_id,stage,model,input_json,status,created_at,
                          elapsed,fx,usage_json,output_json,error) VALUES(?,?,?,'identify','Local roll OCR',?,?,?,?,1,?,?,?)
                          ON CONFLICT(run_id,request_id) DO NOTHING""",(uuid4().hex,rid,marker,
                          engine.encoded({"crop_percent":engine.CROP_PERCENT,"page_count":1}),"done" if success else "failed",
                          now(),time.perf_counter()-start,engine.encoded({"cost":0,"total_tokens":0}),
                          engine.encoded(result),None if success else result["reason"]))
+        if result["ocr_error"]:
+            response.status_code = school.ISSUES[result["ocr_error"]["code"]].status
         return result
 
     @app.post("/lab/api/sources")

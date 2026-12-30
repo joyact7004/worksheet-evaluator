@@ -2,6 +2,7 @@ import base64
 from io import BytesIO
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ import api_batch_runner as runner
 import test_lab
 from backend import lab_engine
 from backend.school import read_roll
+from backend.roll_ocr import ISSUES
 from test_backend import AI
 
 
@@ -132,7 +134,7 @@ class SchoolTests(unittest.TestCase):
             self.req("POST",self.base+"/parse",{"revision":2})
         sid=self.submit(key)
         rid=self.req("POST","/lab/api/open/"+sid)["id"]
-        with patch("backend.school.read_roll",return_value=(None,"Illegible roll")):
+        with patch("backend.school.read_roll",return_value=(None,"ROLL_NOT_FOUND")):
             result=self.req("POST","/lab/api/runs/"+rid+"/roll")
         self.assertEqual(result["identity_state"],"review")
         self.req("POST",f"/admin/school/copies/{sid}/confirm",{"roll":"7"},422)
@@ -156,14 +158,78 @@ class SchoolTests(unittest.TestCase):
                 for w in words.split():
                     tsv+=f"5\t1\t1\t{idx}\t{conf}\t{w}\n"
             from subprocess import CompletedProcess
-            with patch("backend.school.subprocess.run",return_value=CompletedProcess([],0,tsv.encode())):
-                return read_roll(b"synthetic crop")[0]
-        self.assertEqual(read([("Roll No: 007",94)]),"007")
-        self.assertEqual(read([("Roll No: 7a015",94)]),"7A015")
-        self.assertIsNone(read([("Roll No: 7 A015",94)]))
-        for lines in [[("Class 7",99)],[("Roll No: 007",70)],[("Roll: 007 1",95)],
-                      [("Roll: 007",94),("Roll: 008",95)]]:
-            self.assertIsNone(read(lines))
+            with patch("backend.roll_ocr.subprocess.run",return_value=CompletedProcess([],0,tsv.encode())):
+                return read_roll(b"synthetic crop")
+        self.assertEqual(read([("Roll No: 007",94)]),("007",""))
+        self.assertEqual(read([("Roll No: 7a015",94)]),("7A015",""))
+        for lines, code in [
+            ([("Class 7",99)], "ROLL_NOT_FOUND"), ([("Roll No: 007",70)], "ROLL_LOW_CONFIDENCE"),
+            ([("Roll No: 7 A015",94)], "ROLL_AMBIGUOUS"), ([("Roll: 007 1",95)], "ROLL_AMBIGUOUS"),
+            ([("Roll: 007",94),("Roll: 008",95)], "ROLL_AMBIGUOUS"),
+            ([("Roll No: 007","nan")], "OCR_INVALID_OUTPUT"),
+        ]:
+            self.assertEqual(read(lines),(None,code))
+
+    def test_engine_errors_identify_the_cause_without_exposing_stderr(self):
+        private = b"private worksheet text"
+        for exc,code in [
+            (FileNotFoundError(), "OCR_ENGINE_MISSING"), (PermissionError(), "OCR_PERMISSION_DENIED"),
+            (subprocess.TimeoutExpired("tesseract",18), "OCR_TIMEOUT"), (OSError(), "OCR_ENGINE_START_FAILED"),
+            (subprocess.CalledProcessError(1,"tesseract",stderr=b"Error opening data file eng.traineddata "+private),"OCR_ENGLISH_DATA_MISSING"),
+            (subprocess.CalledProcessError(2,"tesseract",stderr=private),"OCR_ENGINE_EXIT"),
+        ]:
+            with self.subTest(code=code), patch("backend.roll_ocr.subprocess.run",side_effect=exc):
+                self.assertEqual(read_roll(b"image"),(None,code))
+        with patch("backend.roll_ocr.subprocess.run",return_value=subprocess.CompletedProcess([],0,b"bad TSV")):
+            self.assertEqual(read_roll(b"image"),(None,"OCR_INVALID_OUTPUT"))
+
+    def test_legacy_failure_retry_and_attempt_history(self):
+        sid=self.submit(self.publish())
+        rid=self.req("POST","/lab/api/open/"+sid)["id"]
+        url="/lab/api/runs/"+rid
+        with self.app.state.database.connect(write=True) as c:
+            c.execute("UPDATE school_copies SET identity_state='review', reason=? WHERE submission_id=?",
+                      ("Local OCR unavailable. Inspect the first-page crop.",sid))
+        prior=self.req("GET",url)["school"]
+        self.assertEqual(prior["ocr_error"]["code"],"OCR_LEGACY_FAILURE")
+        self.assertEqual(prior["retry_token"],"legacy")
+        with patch("backend.school.read_roll",side_effect=[(None,"OCR_TIMEOUT"),("007","")]) as read:
+            cached=self.req("POST",url+"/roll",expected=503)
+            self.assertEqual(cached["retry_token"],"legacy")
+            read.assert_not_called()
+            first=self.req("POST",url+"/roll?retry_of=legacy",expected=504)
+            self.assertEqual(first["ocr_error"]["code"],"OCR_TIMEOUT")
+            self.assertTrue(first["ocr_error"]["retryable"])
+            self.assertIn("18",first["reason"])
+            self.assertEqual(self.req("POST",url+"/roll?retry_of=legacy",expected=504),first)
+            review=next(r for r in self.req("GET","/admin/school")["reviews"] if r["submission_id"]==sid)
+            self.assertEqual(review["ocr_error"],first["ocr_error"])
+            matched=self.req("POST",url+"/roll?retry_of="+review["retry_token"])
+            self.assertEqual(matched["student_name"],"Student A")
+            self.assertIsNone(matched["ocr_error"])
+            self.req("POST",url+"/roll?retry_of="+review["retry_token"])
+            self.assertEqual(read.call_count,2)
+        attempts=self.req("GET",url)["attempts"]
+        self.assertEqual(len(attempts),3)
+        self.assertTrue(all(a["usage"]["cost"]==0 for a in attempts))
+
+    def test_fetch_decode_and_roster_failure_responses(self):
+        key=self.publish()
+        for target,effect,code,status in [
+            ("backend.lab_engine.read_object",httpx.ConnectError("sensitive signed URL"),"HEADER_FETCH_FAILED",502),
+            ("backend.lab_engine.image_bytes",ValueError("private image"),"HEADER_IMAGE_INVALID",422),
+            ("backend.school.read_roll",lambda _:("099",""),"ROLL_NOT_IN_ROSTER",200),
+        ]:
+            sid=self.submit(key)
+            rid=self.req("POST","/lab/api/open/"+sid)["id"]
+            with patch(target,side_effect=effect):
+                result=self.req("POST","/lab/api/runs/"+rid+"/roll",expected=status)
+            self.assertEqual(result["ocr_error"]["code"],code)
+            self.assertEqual(result["reason"],ISSUES[code].message)
+            self.assertEqual(bool(result["retry_token"]),status>=500)
+            self.assertNotIn("sensitive",str(result))
+            # Batch clients still receive a saved review as a workflow result.
+            self.assertEqual(self.req("POST","/admin/school/copies/"+sid+"/identify")["ocr_error"],result["ocr_error"])
 
     def test_teacher_key_scope_and_stale_upload(self):
         first = self.publish()

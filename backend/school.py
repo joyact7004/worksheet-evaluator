@@ -1,24 +1,23 @@
 """School test setup and roll identification shared by the lab and the batch runner."""
 import base64
 import binascii
-import csv
 from datetime import datetime, timedelta, timezone
-from io import StringIO
 import json
 import logging
 from pathlib import Path
 import re
-import subprocess
 import time
 from typing import Annotated
 from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Request
+from PIL import Image
 from fastapi.responses import FileResponse, Response
 from pydantic import Field, StringConstraints
 
 from . import lab_engine as engine
 from . import rubric_metrics
+from .roll_ocr import ISSUES, identity_result, read_roll
 from .models import ParsedKey, StrictModel
 from .security import now
 
@@ -165,68 +164,59 @@ def upload_target(conn, body, center):
 
 
 def pinned_copy(conn, sid):
-    row = conn.execute("""SELECT p.identity_state,p.detected_roll,p.reason,p.key_id,p.test_id,k.pdf_sha256,
+    row = conn.execute("""SELECT p.identity_state,p.detected_roll,p.reason,d.ocr_code,d.ocr_attempt_id,p.key_id,p.test_id,k.pdf_sha256,
         k.key_json,k.worksheet_id,f.object_key FROM school_copies p JOIN parsed_keys k ON k.id=p.key_id
         JOIN submissions s ON s.id=p.submission_id JOIN lab_sources f ON f.center_id=s.center_id AND f.sha=k.pdf_sha256
-        WHERE p.submission_id=?""", (sid,)).fetchone()
+        LEFT JOIN school_roll_diagnostics d ON d.submission_id=p.submission_id WHERE p.submission_id=?""", (sid,)).fetchone()
     return dict(row) if row else None
 
 
-def read_roll(crop):
-    """Accept a single explicitly labelled roster code on one confident OCR line."""
+class HeaderReadError(Exception):
+    pass
+
+
+def header_crop(storage, object_key):
     try:
-        result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
-                                input=crop, capture_output=True, timeout=18, check=True)
-    except (OSError, subprocess.SubprocessError):
-        return None, "Local OCR unavailable. Inspect the first-page crop."
-    lines = {}
-    for word in csv.DictReader(StringIO(result.stdout.decode("utf-8", "replace")), delimiter="\t"):
-        if word.get("level") == "5" and word.get("text", "").strip():
-            line = tuple(word[k] for k in ("block_num","par_num","line_num"))
-            lines.setdefault(line, []).append(word)
-    hits = []
-    for words in lines.values():
-        text = " ".join(w["text"] for w in words)
-        pattern = r"\broll\s*(?:number|no\.?)?\s*[:#.=\-]?\s*([A-Z0-9]{1,12})(?=\s|$)"
-        for match in re.finditer(pattern, text, re.I):
-            if not re.search(r"[0-9]", match[1]):
-                continue
-            start = 0
-            confidence = []
-            for word in words:
-                end = start + len(word["text"])
-                if start < match.end() and end > match.start():
-                    confidence.append(float(word["conf"]))
-                start = end + 1
-            # A split digit, correction or range must be reviewed as a whole.
-            tail=text[match.end():]
-            if re.match(r"^\s*[/,\-]?\s*(?:[A-Za-z]*[0-9]|[A-Za-z](?:\s|$))",tail):
-                return None,"Multiple or split roll digits. Inspect the crop."
-            hits.append((match[1].upper(), min(confidence)))
-    if len(hits) == 1 and hits[0][1] >= 85:
-        return hits[0][0], ""
-    return None, "The header needs one clearly labelled roll number. Inspect the crop."
+        page = engine.read_object(storage, object_key)
+    except Exception as exc:
+        # Storage adapters can fail during URL signing, HTTP retrieval, or a local read.
+        logging.getLogger(__name__).warning("First-page storage read failed (%s)", type(exc).__name__)
+        raise HeaderReadError("HEADER_FETCH_FAILED") from None
+    try:
+        return engine.image_bytes(page, crop=True)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise HeaderReadError("HEADER_IMAGE_INVALID") from None
 
 
-def resolve_identity(database, storage, sid, user, *, manual=None, selected_id=None):
+def resolve_identity(database, storage, sid, user, *, manual=None, selected_id=None, retry_of=None):
     with database.connect() as conn:
-        row = found(conn.execute("""SELECT p.*,s.center_id,f.object_key FROM school_copies p
+        row = found(conn.execute("""SELECT p.*,s.center_id,f.object_key,d.ocr_code,d.ocr_attempt_id FROM school_copies p
+            LEFT JOIN school_roll_diagnostics d ON d.submission_id=p.submission_id
             JOIN submissions s ON s.id=p.submission_id JOIN submission_pages f ON f.submission_id=s.id AND f.page_number=1
             WHERE s.id=? AND s.center_id=?""", (sid,user["center_id"])).fetchone(), "Test submission unavailable.")
-    if row["identity_state"] in ("matched","confirmed") or (row["identity_state"]=="review" and manual is None):
-        return {k:row[k] for k in ("identity_state","detected_roll","reason")}
-    roll, reason = manual, ""
+    previous = identity_result(row)
+    if row["identity_state"] in ("matched","confirmed"):
+        return previous
+    if row["identity_state"] == "review" and manual is None:
+        if not retry_of or retry_of != previous["retry_token"]:
+            return previous
+    roll, code = manual, ""
     if manual is None:
         try:
-            crop = engine.image_bytes(engine.read_object(storage, row["object_key"]), crop=True)
-            roll, reason = read_roll(crop)
-        except (OSError, ValueError):
-            roll, reason = None, "The header image could not be read."
+            crop = header_crop(storage, row["object_key"])
+        except HeaderReadError as exc:
+            code = exc.args[0]
+        else:
+            roll, code = read_roll(crop)
     student = json.loads(row["roster_json"]).get(roll)
     with database.connect(write=True) as conn:
         current = conn.lock_row("SELECT * FROM school_copies WHERE submission_id=?", (sid,)).fetchone()
-        if current["identity_state"] in ("matched","confirmed"):
-            return {k:current[k] for k in ("identity_state","detected_roll","reason")}
+        diag = conn.execute("SELECT ocr_code,ocr_attempt_id FROM school_roll_diagnostics WHERE submission_id=?", (sid,)).fetchone()
+        current_result = identity_result({**dict(current), "ocr_code":diag["ocr_code"] if diag else None,
+                                          "ocr_attempt_id":diag["ocr_attempt_id"] if diag else None})
+        if current["identity_state"] in ("matched","confirmed") or (
+                manual is None and current_result["ocr_attempt_id"] != previous["ocr_attempt_id"]):
+            return current_result
         if manual is not None:
             chosen = conn.lock_row("""SELECT r.student_id FROM school_roster r JOIN submissions s ON s.class_id=r.class_id
                                       WHERE s.id=? AND r.roll=? AND r.active=1""", (sid, roll)).fetchone()
@@ -236,15 +226,23 @@ def resolve_identity(database, storage, sid, user, *, manual=None, selected_id=N
                 raise HTTPException(409, "That roll was reassigned. Reload the roster and confirm the student.")
             student = chosen["student_id"]
         state = ("confirmed" if manual else "matched") if student else "review"
-        if not student and not reason:
-            reason = "The roll does not match this section's roster."
+        if not student and not code:
+            code = "ROLL_NOT_IN_ROSTER"
+        reason = ISSUES[code].message if code else ""
+        attempt_id = uuid4().hex
+        conn.execute("""INSERT INTO school_roll_diagnostics(submission_id,ocr_attempt_id,ocr_code) VALUES(?,?,?)
+                     ON CONFLICT(submission_id) DO UPDATE SET ocr_attempt_id=excluded.ocr_attempt_id,ocr_code=excluded.ocr_code""",
+                     (sid,attempt_id,code or None))
         if student:
             conn.execute("UPDATE submissions SET student_id=?,updated_at=? WHERE id=?", (student,now(),sid))
             conn.execute("""UPDATE submissions SET status='PENDING',failure_code=NULL WHERE id=?
                             AND status='FAILED' AND failure_code='ROLL_REVIEW'""",(sid,))
         conn.execute("""UPDATE school_copies SET identity_state=?,detected_roll=?,reason=?,resolved_by=?,resolved_at=?
                         WHERE submission_id=?""", (state,roll,reason,user["id"] if manual else "local-ocr",now(),sid))
-    return {"identity_state":state,"detected_roll":roll,"reason":reason}
+    if code and ISSUES[code].status >= 500:
+        logging.getLogger(__name__).warning("Local roll OCR attempt %s failed: %s", attempt_id, code)
+    return identity_result({"identity_state":state,"detected_roll":roll,"reason":reason,
+                            "ocr_attempt_id":attempt_id,"ocr_code":code})
 
 
 def install_school(app, database, storage, admin, teacher, writer):
@@ -266,10 +264,14 @@ def install_school(app, database, storage, admin, teacher, writer):
             students = [dict(r) for r in conn.execute("""SELECT r.student_id,r.class_id,r.roll,u.name FROM school_roster r
                 JOIN users u ON r.student_id=u.id WHERE u.center_id=? AND r.active=1 ORDER BY r.class_id,r.roll""",
                 (user["center_id"],))]
-            reviews = [dict(r) for r in conn.execute("""SELECT p.submission_id,p.identity_state,p.reason,t.title,s.name AS class_name,u.class_id
+            reviews = [dict(r) for r in conn.execute("""SELECT p.submission_id,p.identity_state,p.reason,p.detected_roll,d.ocr_code,d.ocr_attempt_id,t.title,s.name AS class_name,u.class_id
                 FROM school_copies p JOIN school_tests t ON t.id=p.test_id JOIN submissions u ON u.id=p.submission_id
+                LEFT JOIN school_roll_diagnostics d ON d.submission_id=p.submission_id
                 JOIN classes s ON s.id=u.class_id WHERE u.center_id=? AND p.identity_state IN ('pending','review')
                 ORDER BY u.created_at""", (user["center_id"],))]
+        for review in reviews:
+            review.update(identity_result(review))
+            review.pop("ocr_code")
         return {"courses":courses,"sections":sections,"students":students,"reviews":reviews}
 
     def save_course(body, user, cid=None):
@@ -329,8 +331,8 @@ def install_school(app, database, storage, admin, teacher, writer):
             return {"id": save_student(conn, user["center_id"], body, uid)}
 
     @app.post("/admin/school/copies/{sid}/identify")
-    def identify(sid: str,user=Depends(admin)):
-        return resolve_identity(database,storage,sid,user)
+    def identify(sid: str,retry_of: str | None=None,user=Depends(admin)):
+        return resolve_identity(database,storage,sid,user,retry_of=retry_of)
 
     @app.post("/admin/school/copies/{sid}/confirm")
     def confirm(sid: str,body: ConfirmRoll,user=Depends(admin)):
@@ -342,7 +344,12 @@ def install_school(app, database, storage, admin, teacher, writer):
             row=found(conn.execute("""SELECT f.object_key FROM submission_pages f JOIN submissions s ON s.id=f.submission_id
                 JOIN school_copies p ON p.submission_id=s.id WHERE s.id=? AND s.center_id=? AND f.page_number=1""",
                 (sid,user["center_id"])).fetchone(),"Copy unavailable.")
-        return Response(engine.image_bytes(engine.read_object(storage,row["object_key"]),crop=True),media_type="image/jpeg",
+        try:
+            crop = header_crop(storage,row["object_key"])
+        except HeaderReadError as exc:
+            issue = ISSUES[exc.args[0]]
+            raise HTTPException(issue.status, issue.message) from None
+        return Response(crop,media_type="image/jpeg",
                         headers={"Cache-Control":"no-store"})
 
     def teacher_test(conn,tid,user,revision=None):
