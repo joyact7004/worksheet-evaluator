@@ -6,6 +6,7 @@ let token = sessionStorage.getItem("alc.lab.token") || "";
 let config, runId, state, copies = [], stage = "identify", poll, messageTimer;
 let opened = 0, listVersion = 0, pendingClick, busy = false;
 const modelChoice = {}, objectURLs = new Map();
+const batchMode = !["single","school"].includes(new URLSearchParams(location.search).get("view"));
 
 function node(tag, text, cls) {
   const e = document.createElement(tag);
@@ -33,6 +34,7 @@ function signOut() {
   $("desk").hidden = true; $("stageNav").hidden = true; $("login").hidden = false;
   document.querySelector(".ws-drawer[open]")?.close();document.body.classList.add("signed-out");
   releaseURLs();
+  if (typeof stopBatch === "function") stopBatch();
 }
 async function api(path, options = {}) {
   const headers = {...options.headers};
@@ -145,6 +147,10 @@ async function loadCopies() {
   const list = await api("/admin/submissions?date=" + $("date").value);
   if (ticket !== listVersion) return;
   copies = list.filter(x => x.status !== "UPLOADING");
+  if (batchMode) {
+    $("batchDesk").hidden=false;$("singleFilter").hidden=true;$("empty").hidden=true;
+    await loadBatchPage();return;
+  }
   options($("sub"), copies.map(x=>[x.submission_id,x.student_name + " · " + (x.subject || x.worksheet_title)]));
   $("empty").hidden = !!copies.length; await openCopy();
 }
@@ -365,4 +371,4 @@ $("run").onclick=safe(async()=>{
     busy=false;if(id===runId)await refresh(id);
   }
 });
-if(token)safe(start)();
+if(token)window.addEventListener("DOMContentLoaded",safe(start),{once:true});

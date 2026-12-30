@@ -88,6 +88,15 @@ class Choice(BaseModel):
     revision: int
 
 
+def ensure_run(conn, sid, user, pinned):
+    selection = {"source": pinned["pdf_sha256"], "rubric": "registered:" + pinned["key_id"]} if pinned else {}
+    conn.execute("""INSERT INTO lab_runs(id,center_id,user_id,submission_id,selection) VALUES(?,?,?,?,?)
+                    ON CONFLICT(user_id,submission_id) DO NOTHING""",
+                 (uuid4().hex, user["center_id"], user["id"], sid, engine.encoded(selection)))
+    return dict(conn.execute("SELECT * FROM lab_runs WHERE user_id=? AND submission_id=?",
+                             (user["id"], sid)).fetchone())
+
+
 def pages_for(conn, run):
     rows = conn.execute("""SELECT object_key FROM submission_pages WHERE submission_id=?
                            ORDER BY page_number""", (run["submission_id"],)).fetchall()
@@ -161,13 +170,17 @@ class LabWorker:
         self.db, self.storage = database, storage
         self.wake = Event()
         self.stopping = Event()
+        self.local_only = False
 
     def claim(self):
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat(timespec="seconds")
         with self.db.connect(write=True) as conn:
             conn.execute("""UPDATE lab_attempts SET status='interrupted',error='Worker interrupted. Provider cost unknown.'
                             WHERE status='running' AND started_at<?""", (cutoff,))
-            sql = "SELECT * FROM lab_attempts WHERE status='queued' ORDER BY created_at,id LIMIT 1"
+            sql = "SELECT * FROM lab_attempts WHERE status='queued'"
+            if self.local_only:
+                sql += " AND model='Local roll OCR'"
+            sql += " ORDER BY created_at,id LIMIT 1"
             if conn.postgres:
                 sql += " FOR UPDATE SKIP LOCKED"
             row = conn.execute(sql).fetchone()
@@ -189,6 +202,25 @@ class LabWorker:
             ctx = json.loads(row["input_json"])
             stage = row["stage"]
             school_roll = stage == "identify" and ctx.get("identification_mode") == "school_roll"
+            if row["model"] == "Local roll OCR":
+                try:
+                    roll, code = school.read_roll(school.header_crop(self.storage, ctx["pages"][0]))
+                except school.HeaderReadError as exc:
+                    roll, code = None, exc.args[0]
+                with self.db.connect() as conn:
+                    candidate = school.model_roll_candidate(conn, ctx["submission_id"],
+                        {"roll": roll, "status": "readable" if roll else "unclear"})
+                if candidate["identity_state"] == "review":
+                    diagnostic = school.identity_result({"identity_state":"review","detected_roll":roll,"reason":"",
+                        "ocr_code":code or "ROLL_NOT_IN_ROSTER","ocr_attempt_id":None})
+                    candidate.update(reason=diagnostic["reason"],ocr_error=diagnostic["ocr_error"])
+                failed = code and school.ISSUES[code].status >= 400
+                with self.db.connect(write=True) as conn:
+                    conn.execute("""UPDATE lab_attempts SET status=?,elapsed=?,output_json=?,usage_json=?,error=?
+                                    WHERE id=? AND status='running'""",
+                                 ("failed" if failed else "done",time.perf_counter()-start,engine.encoded(candidate),
+                                  engine.encoded({"cost":0,"total_tokens":0}),candidate["reason"] if failed else None,row["id"]))
+                return True
             images = []
             prompt = ctx["prompt"]
             if stage in ("identify", "transcribe"):
@@ -243,10 +275,10 @@ class LabWorker:
     @contextmanager
     def lifespan(self):
         thread = None
-        if os.getenv("OPENROUTER_API_KEY"):
-            self.stopping.clear()
-            thread = Thread(target=self.loop, daemon=True, name="worksheet-lab")
-            thread.start()
+        self.stopping.clear()
+        self.local_only = not bool(os.getenv("OPENROUTER_API_KEY"))
+        thread = Thread(target=self.loop, daemon=True, name="worksheet-lab")
+        thread.start()
         try:
             yield
         finally:
@@ -257,13 +289,15 @@ class LabWorker:
 
 
 def install_lab(app, database, storage, admin, worker):
+    from .lab_batch import install_batch
+    install_batch(app, database, storage, admin, worker)
     @app.get("/lab", include_in_schema=False)
     def lab_page():
         return FileResponse(HERE / "lab.html", headers=NO_STORE)
 
     @app.get("/lab/assets/{asset}", include_in_schema=False)
     def assets(asset: str):
-        if asset not in ("lab.js", "lab.css", "workspace.css", "workspace.js"):
+        if asset not in ("lab.js", "lab_batch.js", "lab.css", "workspace.css", "workspace.js"):
             raise HTTPException(404)
         return FileResponse(HERE / asset)
 
@@ -282,12 +316,7 @@ def install_lab(app, database, storage, admin, worker):
             row_or_404(conn.execute("SELECT id FROM submissions WHERE id=? AND center_id=? AND status<>'UPLOADING'",
                                     (submission_id, user["center_id"])).fetchone())
             pinned=school.pinned_copy(conn,submission_id)
-            selection={"source":pinned["pdf_sha256"],"rubric":"registered:"+pinned["key_id"]} if pinned else {}
-            conn.execute("""INSERT INTO lab_runs(id,center_id,user_id,submission_id,selection) VALUES(?,?,?,?,?)
-                            ON CONFLICT(user_id,submission_id) DO NOTHING""",
-                         (uuid4().hex, user["center_id"], user["id"], submission_id,engine.encoded(selection)))
-            return dict(conn.execute("SELECT id FROM lab_runs WHERE user_id=? AND submission_id=?",
-                                     (user["id"], submission_id)).fetchone())
+            return {"id": ensure_run(conn, submission_id, user, pinned)["id"]}
 
     @app.get("/lab/api/runs/{rid}")
     def state(rid: str, user=Depends(admin)):

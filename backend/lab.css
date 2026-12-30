@@ -33,6 +33,13 @@ label input,label select { width:100%; font-weight:400; }
 .results { display:grid; gap:14px; grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr)); }
 .result { display:flex; flex-direction:column; gap:10px; }
 .result.selected { border:2px solid var(--accent); }
+#batchDesk .paper{margin:14px 0}#batchDesk h3{margin:10px 0}#batchDesk .filters{align-items:end}
+.batchChecks{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:8px;max-height:265px;overflow:auto;margin:12px 0}
+.batchChecks label{display:flex;gap:8px;align-items:center;font-weight:400}.batchChecks input{width:auto}
+.batchRow{padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}.batchRow summary{cursor:pointer}
+.batchChoice{display:grid;grid-template-columns:minmax(140px,1fr) minmax(180px,2fr);gap:10px;align-items:center}
+#batchDesk select{max-width:100%}#batchMetrics{color:var(--primary-dark);font-weight:600}
+@media(max-width:650px){.batchChoice{grid-template-columns:1fr}}
 .metrics { border-radius:8px; padding:9px 12px; background:var(--tint); font-variant-numeric:tabular-nums; }
 .metrics b { color:var(--primary-dark); }
 .hint,.meta,.summary,.spend span,.sectionTitle>span { font-size:.86rem; }

@@ -222,6 +222,28 @@ CREATE TABLE IF NOT EXISTS lab_attempts (
 CREATE INDEX IF NOT EXISTS lab_queue_idx ON lab_attempts(status, created_at);
 CREATE INDEX IF NOT EXISTS lab_rubric_idx ON lab_attempts(source_sha, stage, status);
 
+CREATE TABLE IF NOT EXISTS lab_batches (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), center_id TEXT NOT NULL REFERENCES centers(id),
+    title TEXT NOT NULL, created_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS lab_batch_members (
+    batch_id TEXT NOT NULL REFERENCES lab_batches(id), run_id TEXT NOT NULL REFERENCES lab_runs(id),
+    position INTEGER NOT NULL, selection TEXT NOT NULL, PRIMARY KEY(batch_id,run_id), UNIQUE(batch_id,position)
+);
+CREATE TABLE IF NOT EXISTS lab_batch_trials (
+    id TEXT PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES lab_batches(id), request_id TEXT NOT NULL,
+    stage TEXT NOT NULL, model TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+    UNIQUE(batch_id,request_id)
+);
+CREATE TABLE IF NOT EXISTS lab_batch_results (
+    trial_id TEXT NOT NULL REFERENCES lab_batch_trials(id), run_id TEXT NOT NULL REFERENCES lab_runs(id),
+    attempt_id TEXT NOT NULL REFERENCES lab_attempts(id), PRIMARY KEY(trial_id,run_id)
+);
+CREATE INDEX IF NOT EXISTS lab_batch_trials_idx ON lab_batch_trials(batch_id,created_at);
+CREATE TABLE IF NOT EXISTS lab_batch_reviews (
+    trial_id TEXT PRIMARY KEY REFERENCES lab_batch_trials(id), version TEXT NOT NULL, review_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS school_sections (
     class_id TEXT PRIMARY KEY REFERENCES classes(id), center_id TEXT NOT NULL REFERENCES centers(id),
     grade TEXT NOT NULL, section TEXT NOT NULL, grade_key TEXT NOT NULL, section_key TEXT NOT NULL,
