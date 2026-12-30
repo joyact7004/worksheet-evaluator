@@ -9,11 +9,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from typing import Annotated
 from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import Field
+from pydantic import Field, StringConstraints
 
 from . import lab_engine as engine
 from .models import ParsedKey, StrictModel
@@ -48,10 +49,18 @@ class Course(StrictModel):
     subject: str = Field(min_length=1, max_length=120)
 
 
+Roll = Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, min_length=1, max_length=12,
+                                       pattern=r"^[A-Za-z0-9]*[0-9][A-Za-z0-9]*$")]
+
+
 class Student(StrictModel):
     name: str = Field(min_length=1, max_length=150)
-    roll: str = Field(pattern=r"^[0-9]{1,12}$")
+    roll: Roll
     class_id: str
+
+
+class StudentEdit(Student):
+    previous: Student
 
 
 class NewTest(StrictModel):
@@ -72,7 +81,55 @@ class RubricEdit(Revision):
 
 
 class ConfirmRoll(StrictModel):
-    roll: str = Field(pattern=r"^[0-9]{1,12}$")
+    roll: Roll
+    student_id: str | None = None
+
+
+def ensure_section(conn, center, grade, section):
+    """Resolve a section independently of subject selection. Caller holds the center lock."""
+    row = conn.execute("SELECT class_id FROM school_sections WHERE center_id=? AND grade_key=? AND section_key=?",
+                       (center, grade.lower(), section.lower())).fetchone()
+    if row:
+        return row["class_id"]
+    display = f"{grade} {section}"
+    existing = conn.execute("SELECT id FROM classes WHERE center_id=? AND LOWER(name)=LOWER(?)", (center, display)).fetchall()
+    if len(existing) > 1:
+        raise HTTPException(409, "Multiple classes have this label. Resolve the duplicate class before enrolling.")
+    class_id = existing[0]["id"] if existing else uuid4().hex
+    if not existing:
+        conn.execute("INSERT INTO classes VALUES(?,?,?)", (class_id, center, display))
+    conn.execute("INSERT INTO school_sections VALUES(?,?,?,?,?,?)",
+                 (class_id, center, grade, section, grade.lower(), section.lower()))
+    return class_id
+
+
+def save_student(conn, center, body, uid=None):
+    found(conn.lock_row("SELECT class_id FROM school_sections WHERE class_id=? AND center_id=?",
+                        (body.class_id, center)).fetchone(), "Section unavailable.")
+    name = label(body.name)
+    if uid:
+        current = found(conn.lock_row("""SELECT r.roll,r.class_id,u.name FROM school_roster r
+            JOIN users u ON u.id=r.student_id WHERE r.student_id=? AND u.center_id=? AND r.active=1""",
+            (uid, center)).fetchone(), "Student unavailable.")
+        if current != body.previous.model_dump():
+            raise HTTPException(409, "This student's details changed. Reload the roster before editing.")
+    owner = conn.execute("SELECT student_id FROM school_roster WHERE class_id=? AND roll=?",
+                         (body.class_id, body.roll)).fetchone()
+    if owner and owner["student_id"] != uid:
+        raise HTTPException(409, "That roll is already assigned in this section.")
+    if uid:
+        conn.execute("UPDATE users SET name=? WHERE id=?", (name, uid))
+        conn.execute("UPDATE school_roster SET class_id=?,roll=? WHERE student_id=?", (body.class_id, body.roll, uid))
+        if body.class_id == current["class_id"]:
+            return uid
+        conn.execute("DELETE FROM class_memberships WHERE class_id=? AND user_id=?", (current["class_id"], uid))
+    else:
+        uid = uuid4().hex
+        conn.execute("""INSERT INTO users(id,center_id,email,name,password_hash,role,active)
+            VALUES(?,?,?,?,'','STUDENT',0)""", (uid, center, uid+"@roster.invalid", name))
+        conn.execute("INSERT INTO school_roster VALUES(?,?,?,1)", (uid, body.class_id, body.roll))
+    conn.execute("INSERT INTO class_memberships VALUES(?,?) ON CONFLICT(class_id,user_id) DO NOTHING", (body.class_id, uid))
+    return uid
 
 
 def public_tests(conn, center):
@@ -109,7 +166,7 @@ def pinned_copy(conn, sid):
 
 
 def read_roll(crop):
-    """Accept a single explicitly labelled numeric roll on one confident OCR line."""
+    """Accept a single explicitly labelled roster code on one confident OCR line."""
     try:
         result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
                                 input=crop, capture_output=True, timeout=18, check=True)
@@ -123,8 +180,10 @@ def read_roll(crop):
     hits = []
     for words in lines.values():
         text = " ".join(w["text"] for w in words)
-        pattern = r"\broll\s*(?:number|no\.?)?\s*[:#.=\-]?\s*([0-9]{1,12})(?=\s|$)"
+        pattern = r"\broll\s*(?:number|no\.?)?\s*[:#.=\-]?\s*([A-Z0-9]{1,12})(?=\s|$)"
         for match in re.finditer(pattern, text, re.I):
+            if not re.search(r"[0-9]", match[1]):
+                continue
             start = 0
             confidence = []
             for word in words:
@@ -134,15 +193,15 @@ def read_roll(crop):
                 start = end + 1
             # A split digit, correction or range must be reviewed as a whole.
             tail=text[match.end():]
-            if re.match(r"^\s*(?:[0-9]|[/,\-]\s*[0-9])",tail):
+            if re.match(r"^\s*[/,\-]?\s*(?:[A-Za-z]*[0-9]|[A-Za-z](?:\s|$))",tail):
                 return None,"Multiple or split roll digits. Inspect the crop."
-            hits.append((match[1], min(confidence)))
+            hits.append((match[1].upper(), min(confidence)))
     if len(hits) == 1 and hits[0][1] >= 85:
         return hits[0][0], ""
     return None, "The header needs one clearly labelled roll number. Inspect the crop."
 
 
-def resolve_identity(database, storage, sid, user, *, manual=None):
+def resolve_identity(database, storage, sid, user, *, manual=None, selected_id=None):
     with database.connect() as conn:
         row = found(conn.execute("""SELECT p.*,s.center_id,f.object_key FROM school_copies p
             JOIN submissions s ON s.id=p.submission_id JOIN submission_pages f ON f.submission_id=s.id AND f.page_number=1
@@ -157,20 +216,21 @@ def resolve_identity(database, storage, sid, user, *, manual=None):
         except (OSError, ValueError):
             roll, reason = None, "The header image could not be read."
     student = json.loads(row["roster_json"]).get(roll)
-    if manual is not None and not student:
-        with database.connect() as conn:
-            added=conn.execute("""SELECT r.student_id FROM school_roster r JOIN submissions s ON s.class_id=r.class_id
-                                  WHERE s.id=? AND r.roll=? AND r.active=1""",(sid,roll)).fetchone()
-        if not added:
-            raise HTTPException(422, "Add that student to the selected section roster first.")
-        student=added["student_id"]
-    state = ("confirmed" if manual else "matched") if student else "review"
-    if not student and not reason:
-        reason = "The roll does not match this section's roster."
     with database.connect(write=True) as conn:
         current = conn.lock_row("SELECT * FROM school_copies WHERE submission_id=?", (sid,)).fetchone()
         if current["identity_state"] in ("matched","confirmed"):
             return {k:current[k] for k in ("identity_state","detected_roll","reason")}
+        if manual is not None:
+            chosen = conn.lock_row("""SELECT r.student_id FROM school_roster r JOIN submissions s ON s.class_id=r.class_id
+                                      WHERE s.id=? AND r.roll=? AND r.active=1""", (sid, roll)).fetchone()
+            if not chosen:
+                raise HTTPException(422, "Add that student to the selected section roster first.")
+            if selected_id is not None and chosen["student_id"] != selected_id:
+                raise HTTPException(409, "That roll was reassigned. Reload the roster and confirm the student.")
+            student = chosen["student_id"]
+        state = ("confirmed" if manual else "matched") if student else "review"
+        if not student and not reason:
+            reason = "The roll does not match this section's roster."
         if student:
             conn.execute("UPDATE submissions SET student_id=?,updated_at=? WHERE id=?", (student,now(),sid))
             conn.execute("""UPDATE submissions SET status='PENDING',failure_code=NULL WHERE id=?
@@ -194,14 +254,16 @@ def install_school(app, database, storage, admin, teacher, writer):
         with database.connect() as conn:
             courses = [dict(r) for r in conn.execute(COURSES + " WHERE s.center_id=? AND c.active=1 ORDER BY grade,section,subject",
                                                      (user["center_id"],))]
-            students = [dict(r) for r in conn.execute("""SELECT r.class_id,r.roll,u.name FROM school_roster r
+            sections = [dict(r) for r in conn.execute("""SELECT class_id,grade,section FROM school_sections
+                WHERE center_id=? ORDER BY grade,section""", (user["center_id"],))]
+            students = [dict(r) for r in conn.execute("""SELECT r.student_id,r.class_id,r.roll,u.name FROM school_roster r
                 JOIN users u ON r.student_id=u.id WHERE u.center_id=? AND r.active=1 ORDER BY r.class_id,r.roll""",
                 (user["center_id"],))]
             reviews = [dict(r) for r in conn.execute("""SELECT p.submission_id,p.identity_state,p.reason,t.title,s.name AS class_name,u.class_id
                 FROM school_copies p JOIN school_tests t ON t.id=p.test_id JOIN submissions u ON u.id=p.submission_id
                 JOIN classes s ON s.id=u.class_id WHERE u.center_id=? AND p.identity_state IN ('pending','review')
                 ORDER BY u.created_at""", (user["center_id"],))]
-        return {"courses":courses,"students":students,"reviews":reviews}
+        return {"courses":courses,"sections":sections,"students":students,"reviews":reviews}
 
     def save_course(body, user, cid=None):
         grade,section,subject = map(label,(body.grade,body.section,body.subject))
@@ -219,17 +281,7 @@ def install_school(app, database, storage, admin, teacher, writer):
                 if conn.execute("SELECT user_id FROM teacher_class_subjects WHERE class_id=? AND subject_key=?",
                                 (old["class_id"],old["subject"].lower())).fetchone():
                     raise HTTPException(409,"Remove the teacher mapping before moving or renaming this combination.")
-            s = conn.execute("SELECT class_id FROM school_sections WHERE center_id=? AND grade_key=? AND section_key=?",
-                             (center,grade.lower(),section.lower())).fetchone()
-            if s:
-                class_id=s["class_id"]
-            else:
-                display=f"{grade} {section}"
-                existing=conn.execute("SELECT id FROM classes WHERE center_id=? AND LOWER(name)=LOWER(?)",(center,display)).fetchone()
-                class_id=existing["id"] if existing else uuid4().hex
-                if not existing:
-                    conn.execute("INSERT INTO classes VALUES(?,?,?)",(class_id,center,display))
-                conn.execute("INSERT INTO school_sections VALUES(?,?,?,?,?,?)",(class_id,center,grade,section,grade.lower(),section.lower()))
+            class_id = ensure_section(conn, center, grade, section)
             prior=conn.execute("SELECT id,active FROM school_courses WHERE class_id=? AND subject_key=?",
                                (class_id,subject.lower())).fetchone()
             if prior and prior["id"]!=cid:
@@ -261,17 +313,13 @@ def install_school(app, database, storage, admin, teacher, writer):
 
     @app.post("/admin/school/students",status_code=201)
     def enroll(body: Student,user=Depends(admin)):
-        uid=uuid4().hex
         with database.connect(write=True) as conn:
-            found(conn.lock_row("SELECT class_id FROM school_sections WHERE class_id=? AND center_id=?",
-                                (body.class_id,user["center_id"])).fetchone(),"Section unavailable.")
-            if conn.execute("SELECT student_id FROM school_roster WHERE class_id=? AND roll=?",(body.class_id,body.roll)).fetchone():
-                raise HTTPException(409,"That roll is already assigned in this section.")
-            conn.execute("""INSERT INTO users(id,center_id,email,name,password_hash,role,active) VALUES(?,?,?,?,'','STUDENT',0)""",
-                         (uid,user["center_id"],uid+"@roster.invalid",label(body.name)))
-            conn.execute("INSERT INTO school_roster VALUES(?,?,?,1)",(uid,body.class_id,body.roll))
-            conn.execute("INSERT INTO class_memberships VALUES(?,?)",(body.class_id,uid))
-        return {"id":uid}
+            return {"id": save_student(conn, user["center_id"], body)}
+
+    @app.put("/admin/school/students/{uid}")
+    def edit_student(uid: str, body: StudentEdit, user=Depends(admin)):
+        with database.connect(write=True) as conn:
+            return {"id": save_student(conn, user["center_id"], body, uid)}
 
     @app.post("/admin/school/copies/{sid}/identify")
     def identify(sid: str,user=Depends(admin)):
@@ -279,7 +327,7 @@ def install_school(app, database, storage, admin, teacher, writer):
 
     @app.post("/admin/school/copies/{sid}/confirm")
     def confirm(sid: str,body: ConfirmRoll,user=Depends(admin)):
-        return resolve_identity(database,storage,sid,user,manual=body.roll)
+        return resolve_identity(database,storage,sid,user,manual=body.roll,selected_id=body.student_id)
 
     @app.get("/admin/school/copies/{sid}/crop")
     def inspect(sid: str,user=Depends(admin)):

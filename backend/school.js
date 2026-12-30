@@ -35,7 +35,6 @@ function panel(title,...items){return group("paper stack",el("h2",title),...item
 function layout(a,b){$("content").replaceChildren(group("columns",a,b));}
 const nameOf=c=>[c.grade,c.section,c.subject].join(" · ");
 const courses=()=>data.courses||[];
-const distinct=entries=>Array.from(new Map(entries));
 async function api(path,method="GET",payload,blob=false){
   const headers={};
   if(!teacherMode)headers.Authorization="Bearer "+(sessionStorage.getItem("alc.lab.token")||"");
@@ -130,14 +129,22 @@ function teacherAccounts(id){
     panel(t?"Edit teacher":"Create teacher",field("Name",name),field("Username",username),
       field(t?"New password (optional)":"Password",password),scope,actions));
 }
-function roster(){
-  const sections=distinct(courses().map(c=>[c.class_id,c.grade+" · "+c.section]));
+function roster(editing=null){
+  const sections=data.sections.map(s=>[s.class_id,s.grade+" · "+s.section]);
+  if(!courseId && sections.length)courseId=sections[0][0];
   const select=dropdown(sections,"Choose a class and section",courseId);
-  const list=el("div",undefined,"list"),name=input(),roll=input();
-  roll.inputMode="numeric";roll.maxLength=12;
-  const enroll=btn("Add to section",async()=>{
-    await api("/admin/school/students","POST",{name:name.value,roll:roll.value.trim(),class_id:select.value});
-    message("Student enrolled.");await load();
+  const list=el("div",undefined,"list"),name=input(editing?.name),roll=input(editing?.roll);
+  const destination=editing?dropdown(sections,"Choose a class and section",editing.class_id):select;
+  roll.autocapitalize="characters";roll.spellcheck=false;roll.maxLength=12;
+  const enroll=btn(editing?"Save changes":"Add to section",async()=>{
+    const values={name:name.value.trim(),roll:roll.value.trim().toUpperCase(),class_id:destination.value};
+    if(!values.name||!values.class_id||!/^[A-Z0-9]{1,12}$/.test(values.roll)||!/[0-9]/.test(values.roll))
+      throw Error("Choose a section and enter a name and a roll of up to 12 letters and digits, including at least one digit.");
+    if(editing){
+      const {name,roll,class_id}=editing;
+      await api("/admin/school/students/"+editing.student_id,"PUT",{...values,previous:{name,roll,class_id}});
+    }else await api("/admin/school/students","POST",values);
+    courseId=values.class_id;message(editing?"Student details updated.":"Student enrolled.");await load();
   },true);
   const draw=()=>{
     enroll.disabled=!select.value;
@@ -149,13 +156,21 @@ function roster(){
     }
     const table=el("table",undefined,"roster-table"),head=table.createTHead().insertRow(),body=table.createTBody();
     table.setAttribute("aria-label","Students in the selected section");
-    for(const title of ["Roll number","Student name"]){const th=el("th",title);th.scope="col";head.append(th);}
-    for(const student of students){const row=body.insertRow();row.insertCell().textContent=student.roll;row.insertCell().textContent=student.name;}
+    for(const title of ["Roll number","Student name","Action"]){const th=el("th",title);th.scope="col";head.append(th);}
+    for(const student of students){
+      const row=body.insertRow();row.insertCell().textContent=student.roll;row.insertCell().textContent=student.name;
+      const edit=btn("Edit",()=>{message("");roster(student);});
+      edit.setAttribute("aria-label","Edit "+student.name+" ("+student.roll+")");
+      row.insertCell().append(edit);
+    }
     list.append(table);
   };
-  select.onchange=()=>{courseId=select.value;draw();};draw();
-  layout(panel("Section roster",field("Class & section",select),list),panel("Add student",field("Student name",name),
-    field("Roll number (keep leading zeros)",roll),enroll));
+  select.onchange=()=>{courseId=select.value;if(editing)roster();else draw();};draw();
+  const editor=panel(editing?"Edit student":"Add student",field("Student name",name),field("Roll number (keep leading zeros)",roll));
+  if(editing)editor.append(field("Student’s class & section",destination));
+  editor.append(editing?group("row",enroll,btn("Cancel",()=>roster())):enroll);
+  layout(panel("Section roster",field("Class & section",select),list),editor);
+  if(editing)name.focus();
 }
 function review(){
   const right=panel("First-page header",el("p","Choose a submission to inspect its header and section roster.","note"));
@@ -164,12 +179,13 @@ function review(){
     const blob=await api("/admin/school/copies/"+sid+"/crop","GET",undefined,true);
     if(cropURL)URL.revokeObjectURL(cropURL);cropURL=URL.createObjectURL(blob);
     const img=el("img",undefined,"crop");img.src=cropURL;img.alt="First-page header for roll verification";
-    const student=dropdown(data.students.filter(s=>s.class_id===row.class_id).map(s=>[s.roll,s.roll+" · "+s.name]),"Choose the student shown");
+    const roster=data.students.filter(s=>s.class_id===row.class_id);
+    const student=dropdown(roster.map(s=>[s.student_id,s.roll+" · "+s.name]),"Choose the student shown");
     right.replaceChildren(el("h2",row.title),el("p",row.class_name),img,el("p",row.reason||"Identity pending."),
       ...(row.identity_state==="pending" ? [btn("Read roll with local OCR",async()=>{const r=await api("/admin/school/copies/"+sid+"/identify","POST",{});message(r.reason||"Roll matched.");await load();})] : []),
       field("Confirm student from section roster",student),btn("Confirm identity",async()=>{
         if(!student.value)throw Error("Select the student whose roll appears in the header.");
-        await api("/admin/school/copies/"+sid+"/confirm","POST",{roll:student.value});
+        await api("/admin/school/copies/"+sid+"/confirm","POST",{roll:roster.find(s=>s.student_id===student.value).roll, student_id:student.value});
         message("Identity confirmed.");await load();
       },true));
   };

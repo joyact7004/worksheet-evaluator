@@ -157,6 +157,8 @@ class SchoolTests(unittest.TestCase):
             with patch("backend.school.subprocess.run",return_value=CompletedProcess([],0,tsv.encode())):
                 return read_roll(b"synthetic crop")[0]
         self.assertEqual(read([("Roll No: 007",94)]),"007")
+        self.assertEqual(read([("Roll No: 7a015",94)]),"7A015")
+        self.assertIsNone(read([("Roll No: 7 A015",94)]))
         for lines in [[("Class 7",99)],[("Roll No: 007",70)],[("Roll: 007 1",95)],
                       [("Roll: 007",94),("Roll: 008",95)]]:
             self.assertIsNone(read(lines))
@@ -173,3 +175,41 @@ class SchoolTests(unittest.TestCase):
         with patch("httpx.put", side_effect=AssertionError("Stale selection must be rejected before storing images")):
             self.req("POST", "/public/submissions", {"center_id": "c", "test_id": self.tid, "key_version": first,
                      "pages": [{"content_type": "image/png", "data": "MQ=="}]}, 409)
+
+    def test_edit_alphanumeric_roll_and_move_between_sections(self):
+        import backend.school as school
+        with self.app.state.database.connect(write=True) as conn:
+            independent = school.ensure_section(conn, "c", "Class 8", "A")
+        self.assertIn(independent, [s["class_id"] for s in self.req("GET","/admin/school")["sections"]])
+        self.assertNotIn(independent, [c["class_id"] for c in self.req("GET","/admin/school")["courses"]])
+        original = {"name":"Original", "class_id":self.section["A"], "roll":"6A001"}
+        uid = self.req("POST","/admin/school/students",{**original,"roll":"6a001"})["id"]
+        endpoint = "/admin/school/students/"+uid
+        changed = {"name":"Corrected", "class_id":independent, "roll":"8A001", "previous":original}
+        self.req("PUT",endpoint,{**changed,"class_id":self.section["B"],"roll":"007"},409)
+        other = self.client.put(endpoint,headers={"Authorization":"Bearer outside"},json=changed)
+        self.assertEqual(other.status_code,404)
+        self.assertEqual(self.req("PUT",endpoint,changed)["id"],uid)
+        self.req("PUT",endpoint,changed,409)
+        with self.app.state.database.connect() as conn:
+            memberships = [r["class_id"] for r in conn.execute("SELECT class_id FROM class_memberships WHERE user_id=?",(uid,))]
+            self.assertEqual(memberships,[independent])
+        row = next(r for r in self.req("GET","/admin/school")["students"] if r["student_id"]==uid)
+        self.assertEqual((row["name"],row["roll"],row["class_id"]),("Corrected","8A001",independent))
+
+    def test_snapshot_and_manual_confirmation_after_roll_reassignment(self):
+        key=self.publish()
+        old=self.students["A"]
+        before=self.submit(key)
+        manually=self.submit(key)
+        original={"class_id":self.section["A"],"roll":"007","name":"Student A"}
+        self.req("PUT","/admin/school/students/"+old,{**original,"roll":"6A007","previous":original})
+        replacement=self.req("POST","/admin/school/students",{**original,"name":"Replacement"})["id"]
+        with patch("backend.school.read_roll",return_value=("007","")):
+            self.req("POST",f"/admin/school/copies/{before}/identify")
+        endpoint=f"/admin/school/copies/{manually}/confirm"
+        self.req("POST",endpoint,{"roll":"007","student_id":old},409)
+        self.req("POST",endpoint,{"roll":"007","student_id":replacement})
+        with self.app.state.database.connect() as conn:
+            for sid,student in [(before,old),(manually,replacement)]:
+                self.assertEqual(conn.execute("SELECT student_id FROM submissions WHERE id=?",(sid,)).fetchone()["student_id"], student)
