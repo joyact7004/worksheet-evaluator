@@ -25,7 +25,7 @@ Render Free may take about a minute to wake after idling. [Render Free limitatio
 ## Worksheet lab pilot
 
 Open `/lab` on the same service and sign in with an existing admin account.
-Set `OPENROUTER_API_KEY` in the Render service environment to enable the five model selectors' Run action.
+Set `OPENROUTER_API_KEY` in the Render service environment to enable OpenRouter model runs.
 `LAB_INR_PER_USD` defaults to the desktop report's comparison rate of 92.31. Each attempt records its rate and
 the provider's usage and USD cost if returned. Inspect the actual provider under each model result.
 
@@ -56,6 +56,8 @@ uses separate tables and does not publish grades or replace registered rubrics.
 2. Teachers open `/teacher/tests` with their own credentials. They choose an assigned course, create a test, and attach the answer-key PDF. They can reuse a saved rubric, enter one manually, or choose a **Rubric model** from the lab’s model list and click **Generate rubric** using the server’s OpenRouter key. Each generation prepares one draft and records the selected model in the benchmark. Teachers review the questions and marks before publishing.
 3. Publishing the first test turns on required test selection for that center’s QR uploads. Prepare the tests needed by students before switching. A student selects class, section, subject and test and includes a labelled roll number in the top 30% of page one. Each submission keeps the rubric version selected at upload.
 4. The lab and updated desktop batch runner use the server’s English Tesseract installation to match the roll within that section. This step uses zero model tokens. An uncertain read pauses grading for that copy. Open **Roll review** in school management, inspect the crop and confirm the student. A copy previously failed for roll review returns to pending for a new batch.
+
+In the web Lab, **Identify worksheet** defaults to **Local OCR · section roster (₹0)** for published tests. The same dropdown also offers the shared OpenRouter models, including Qwen 3.7 Flash. Choosing a model only changes the selection. **Run this step** sends the top 30% of page one for a roll reading. The server checks the roll against the section roster saved at upload. Compare attempts and click **Confirm student & continue** on the chosen match. Each paid attempt records provider-reported usage and cost in the Lab and the exported INR benchmark, including attempts that return an unclear roll. Missing cost is displayed as unavailable.
 
 Run the desktop app from the updated checkout, or rebuild its executable before using published tests in a desktop batch. Existing uploads without a selected test follow their original evaluation flow.
 

@@ -71,7 +71,7 @@ def public_attempt(row):
     # Only stable source identifiers and model inputs relevant to comparing versions go to the UI.
     ctx = data["input"]
     data["input"] = {k: ctx[k] for k in ("crop_percent", "page_count", "rubric_ref", "transcript_ref",
-                                          "prompt_hash", "image_version", "guidance_hash", "source_label") if k in ctx}
+                                          "prompt_hash", "image_version", "guidance_hash", "source_label", "identification_mode") if k in ctx}
     return data
 
 
@@ -114,17 +114,21 @@ def selected_attempt(conn, run, stage, ref):
     return row_or_404(r)
 
 
-def build_input(conn, run, stage):
+def build_input(conn, run, stage, pinned=None):
     sel = json.loads(run["selection"])
-    ctx = {"prompt": engine.stage_prompt(stage)}
+    school_roll = stage == "identify" and pinned is not None
+    ctx = {"prompt": engine.stage_prompt("school_roll" if school_roll else stage)}
     ctx["prompt_hash"] = engine.sha(ctx["prompt"].encode())
     if stage in ("identify", "transcribe"):
         pages = pages_for(conn, run)
         ctx.update(pages=pages[:1] if stage == "identify" else pages, image_version="oriented-jpeg-v1")
         ctx["page_count"] = len(ctx["pages"])
         if stage == "identify":
-            catalog = registry(conn, run["center_id"])
-            ctx.update(crop_percent=engine.CROP_PERCENT, catalog={k: v["title"] for k, v in catalog.items()})
+            ctx["crop_percent"] = engine.CROP_PERCENT
+            if school_roll:
+                ctx.update(identification_mode="school_roll", submission_id=run["submission_id"], source_sha=pinned["pdf_sha256"])
+            else:
+                ctx["catalog"] = {k: v["title"] for k, v in registry(conn, run["center_id"]).items()}
         return ctx
     source = registry(conn, run["center_id"]).get(sel.get("source"))
     if not source:
@@ -179,9 +183,12 @@ class LabWorker:
         result = {}
         raw = output = error = None
         operation = "preparing worksheet inputs"
+        provider_requested = False
+        school_roll = False
         try:
             ctx = json.loads(row["input_json"])
             stage = row["stage"]
+            school_roll = stage == "identify" and ctx.get("identification_mode") == "school_roll"
             images = []
             prompt = ctx["prompt"]
             if stage in ("identify", "transcribe"):
@@ -196,13 +203,19 @@ class LabWorker:
                 prompt += "\nFrozen grading inputs:\n" + engine.encoded({
                     "rubric": ctx["rubric"], "transcript": ctx["transcript"], "teacher_guidance": ctx.get("guidance", [])})
             operation = "calling OpenRouter"
-            result = engine.call_openrouter(row["model"], prompt, images)
+            provider_requested = True
+            limits = {"max_tokens":1024} if school_roll else {}
+            result = engine.call_openrouter(row["model"], prompt, images, **limits)
             operation = "processing the model response"
             choice = result["choices"][0]
             raw = choice["message"]["content"]
             if choice.get("finish_reason") in ("length", "error", "content_filter"):
                 raise ValueError("Provider returned an incomplete response.")
-            output = engine.encoded(engine.parse_output(stage, raw, ctx))
+            parsed = engine.parse_output(stage, raw, ctx)
+            if school_roll:
+                with self.db.connect() as conn:
+                    parsed = school.model_roll_candidate(conn, ctx["submission_id"], parsed)
+            output = engine.encoded(parsed)
         except Exception as exc:
             # Do not expose signed storage URLs or SDK request headers in a browser.
             if isinstance(exc, (ValueError, KeyError, IndexError)):
@@ -213,7 +226,8 @@ class LabWorker:
             conn.execute("""UPDATE lab_attempts SET status=?,elapsed=?,provider=?,generation_id=?,usage_json=?,
                 raw_output=?,output_json=?,error=? WHERE id=? AND status='running'""",
                 ("failed" if error else "done", time.perf_counter()-start, result.get("provider"), result.get("id"),
-                 engine.encoded(result.get("usage")), raw if isinstance(raw, str) else None, output, error, row["id"]))
+                 engine.encoded({"cost":0,"total_tokens":0} if school_roll and not provider_requested else result.get("usage")),
+                 raw if isinstance(raw, str) else None, output, error, row["id"]))
         return True
 
     def loop(self):
@@ -305,7 +319,7 @@ def install_lab(app, database, storage, admin, worker):
         attempts = [{**a,"started_at":a["started_at"] or a["created_at"]} for a in view["attempts"]]
         costs = [rubric_metrics.event_inr(a) for a in attempts]
         known = [v for v in costs if v is not None]
-        amount = f"₹{sum(known):,.4f}" if known or not attempts else "Unavailable"
+        amount = "₹"+rubric_metrics.inr_text(sum(known)) if known or not attempts else "Unavailable"
         coverage = " · partial cost" if len(known) != len(attempts) else ""
         setup = view["teacher_setup"]
         body = (f"<h1>Worksheet lab benchmark</h1><p>Run {escape(rid)}</p><h2>Lab experiment</h2>"
@@ -328,26 +342,60 @@ def install_lab(app, database, storage, admin, worker):
                         media_type="image/jpeg", headers=NO_STORE)
 
     @app.post("/lab/api/runs/{rid}/roll")
-    def local_roll(rid: str,response: Response,retry_of: str | None=None,user=Depends(admin)):
+    def local_roll(rid: str,response: Response,retry_of: str | None=None,compare_id: UUID | None=None,user=Depends(admin)):
         with database.connect() as conn:
             run=run_row(conn,rid,user)
+            if compare_id:
+                pinned=school.pinned_copy(conn,run["submission_id"])
+                if not pinned or pinned["identity_state"] not in ("matched","confirmed"):
+                    raise HTTPException(409,"An independent local comparison requires a resolved identity.")
+                marker="roll-compare:"+str(compare_id)
+                previous = conn.execute("SELECT output_json FROM lab_attempts WHERE run_id=? AND request_id=?",
+                                        (rid,marker)).fetchone()
+                if previous:
+                    result=json.loads(previous["output_json"])
+                    if result.get("ocr_error"):
+                        response.status_code=school.ISSUES[result["ocr_error"]["code"]].status
+                    return result
+                page=pages_for(conn,run)[0]
         start=time.perf_counter()
-        result=school.resolve_identity(database,storage,run["submission_id"],user,retry_of=retry_of)
+        if compare_id:
+            try:
+                roll,code=school.read_roll(school.header_crop(storage,page))
+            except school.HeaderReadError as exc:
+                roll,code=None,exc.args[0]
+        else:
+            result=school.resolve_identity(database,storage,run["submission_id"],user,retry_of=retry_of)
         with database.connect(write=True) as conn:
             run=run_row(conn,rid,user,lock=True)
-            pinned=school.pinned_copy(conn,run["submission_id"])
-            student=conn.execute("""SELECT u.name,s.worksheet_title FROM submissions s JOIN users u ON u.id=s.student_id
-                                    WHERE s.id=?""",(run["submission_id"],)).fetchone()
-            result.update(student_name=student["name"],test=student["worksheet_title"],matching_pdf_hashes=[pinned["pdf_sha256"]])
-            success=result["identity_state"] in ("matched","confirmed")
-            marker="roll:"+ (result["ocr_attempt_id"] or result["identity_state"]+":"+(result["detected_roll"] or ""))
-            conn.execute("""INSERT INTO lab_attempts(id,run_id,request_id,stage,model,input_json,status,created_at,
+            if compare_id:
+                result=school.model_roll_candidate(conn,run["submission_id"],{"roll":roll,"status":"readable" if roll else "unclear"})
+                if not roll or result["identity_state"]=="review":
+                    diag=school.identity_result({"identity_state":"review","detected_roll":roll,"reason":"",
+                                                 "ocr_code":code or "ROLL_NOT_IN_ROSTER","ocr_attempt_id":None})
+                    result.update(reason=diag["reason"],ocr_error=diag["ocr_error"])
+            else:
+                pinned=school.pinned_copy(conn,run["submission_id"])
+                student=conn.execute("""SELECT u.name,s.worksheet_title FROM submissions s JOIN users u ON u.id=s.student_id
+                                        WHERE s.id=?""",(run["submission_id"],)).fetchone()
+                result.update(student_name=student["name"],test=student["worksheet_title"],matching_pdf_hashes=[pinned["pdf_sha256"]])
+                marker="roll:"+ (result["ocr_attempt_id"] or result["identity_state"]+":"+(result["detected_roll"] or ""))
+                if result["identity_state"]=="confirmed" and conn.execute(
+                    "SELECT id FROM lab_attempts WHERE id=? AND stage='identify' AND model<>'Local roll OCR'",
+                    (result["ocr_attempt_id"],)).fetchone():
+                    return result
+            success=result["identity_state"] in ("matched","confirmed","candidate")
+            inserted = conn.execute("""INSERT INTO lab_attempts(id,run_id,request_id,stage,model,input_json,status,created_at,
                          elapsed,fx,usage_json,output_json,error) VALUES(?,?,?,'identify','Local roll OCR',?,?,?,?,1,?,?,?)
                          ON CONFLICT(run_id,request_id) DO NOTHING""",(uuid4().hex,rid,marker,
                          engine.encoded({"crop_percent":engine.CROP_PERCENT,"page_count":1}),"done" if success else "failed",
                          now(),time.perf_counter()-start,engine.encoded({"cost":0,"total_tokens":0}),
                          engine.encoded(result),None if success else result["reason"]))
-        if result["ocr_error"]:
+            if compare_id and not inserted.rowcount:
+                recorded = conn.execute("SELECT output_json FROM lab_attempts WHERE run_id=? AND request_id=?",
+                                        (rid,marker)).fetchone()
+                result = json.loads(recorded["output_json"])
+        if result.get("ocr_error"):
             response.status_code = school.ISSUES[result["ocr_error"]["code"]].status
         return result
 
@@ -446,12 +494,19 @@ def install_lab(app, database, storage, admin, worker):
             elif body.stage in ("identify", "transcribe", "grade"):
                 attempt = selected_attempt(conn, run, body.stage, body.ref)
                 if body.stage == "identify":
-                    matches = json.loads(attempt["output_json"])["matching_pdf_hashes"]
-                    if len(matches) != 1 or sel.get("source") != matches[0]:
-                        for field in ("source", "rubric", "grade"):
-                            sel.pop(field, None)
-                    if len(matches) == 1:
-                        sel["source"] = matches[0]
+                    result = json.loads(attempt["output_json"])
+                    if pinned:
+                        if attempt["model"] != "Local roll OCR" or result.get("identity_state") == "candidate":
+                            school.accept_model_roll(conn,run["submission_id"],result,attempt["id"],user)
+                        elif result.get("detected_roll") != pinned["detected_roll"] or pinned["identity_state"] not in ("matched","confirmed"):
+                            raise HTTPException(409, "This result does not identify the student on this copy.")
+                    else:
+                        matches = result["matching_pdf_hashes"]
+                        if len(matches) != 1 or sel.get("source") != matches[0]:
+                            for field in ("source", "rubric", "grade"):
+                                sel.pop(field, None)
+                        if len(matches) == 1:
+                            sel["source"] = matches[0]
                 elif body.stage == "transcribe" and sel.get("transcribe") != body.ref:
                     sel.pop("grade", None)
                 elif body.stage == "grade":
@@ -478,12 +533,10 @@ def install_lab(app, database, storage, admin, worker):
                 return {"id": old["id"]}
             if run["revision"] != body.revision:
                 raise HTTPException(409, "Selection changed. Refresh before running.")
-            ctx = build_input(conn, run, body.stage)
             pinned=school.pinned_copy(conn,run["submission_id"])
-            if pinned and body.stage=="identify":
-                raise HTTPException(409,"Use local roll recognition for a published test.")
             if pinned and body.stage in ("transcribe","grade") and pinned["identity_state"] not in ("confirmed","matched"):
                 raise HTTPException(409,"Resolve this student's roll number before evaluating.")
+            ctx = build_input(conn, run, body.stage, pinned)
             config_error = engine.openrouter_config_error()
             if config_error:
                 raise HTTPException(503, config_error)

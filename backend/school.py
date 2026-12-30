@@ -188,6 +188,50 @@ def header_crop(storage, object_key):
         raise HeaderReadError("HEADER_IMAGE_INVALID") from None
 
 
+def save_identity(conn, sid, state, roll, student, code, resolved_by, attempt_id):
+    reason = ISSUES[code].message if code else ""
+    conn.execute("""INSERT INTO school_roll_diagnostics(submission_id,ocr_attempt_id,ocr_code) VALUES(?,?,?)
+                 ON CONFLICT(submission_id) DO UPDATE SET ocr_attempt_id=excluded.ocr_attempt_id,ocr_code=excluded.ocr_code""",
+                 (sid,attempt_id,code or None))
+    if student:
+        conn.execute("UPDATE submissions SET student_id=?,updated_at=? WHERE id=?", (student,now(),sid))
+        conn.execute("""UPDATE submissions SET status='PENDING',failure_code=NULL WHERE id=?
+                        AND status='FAILED' AND failure_code='ROLL_REVIEW'""",(sid,))
+    conn.execute("""UPDATE school_copies SET identity_state=?,detected_roll=?,reason=?,resolved_by=?,resolved_at=?
+                    WHERE submission_id=?""", (state,roll,reason,resolved_by,now(),sid))
+    return identity_result({"identity_state":state,"detected_roll":roll,"reason":reason,
+                            "ocr_attempt_id":attempt_id,"ocr_code":code})
+
+
+def model_roll_candidate(conn, sid, reading):
+    copy = found(conn.execute("""SELECT p.roster_json,s.worksheet_title,s.center_id,k.pdf_sha256 FROM school_copies p
+                 JOIN submissions s ON s.id=p.submission_id JOIN parsed_keys k ON k.id=p.key_id
+                 WHERE p.submission_id=?""", (sid,)).fetchone(), "Test submission unavailable.")
+    roll = reading["roll"]
+    student_id = json.loads(copy["roster_json"]).get(roll)
+    student = conn.execute("SELECT name FROM users WHERE id=? AND center_id=?",
+                           (student_id,copy["center_id"])).fetchone() if student_id else None
+    reasons = {"missing":"The model could not find a labelled roll.", "unclear":"The model could not read one clear roll.",
+               "readable":"The roll does not match this section's roster at upload."}
+    return {"identity_state":"candidate" if student else "review", "detected_roll":roll,
+            "student_name":student["name"] if student else None, "test":copy["worksheet_title"],
+            "reason":"" if student else reasons[reading["status"]], "matching_pdf_hashes":[copy["pdf_sha256"]]}
+
+
+def accept_model_roll(conn, sid, result, attempt_id, user):
+    copy = conn.lock_row("SELECT * FROM school_copies WHERE submission_id=?", (sid,)).fetchone()
+    roll = result.get("detected_roll")
+    student = json.loads(copy["roster_json"]).get(roll)
+    if result.get("identity_state") != "candidate" or not student:
+        raise HTTPException(409, "Select a reading that matches the section roster or use Roll review.")
+    if copy["identity_state"] in ("confirmed","matched"):
+        assigned = conn.execute("SELECT student_id FROM submissions WHERE id=?", (sid,)).fetchone()
+        if copy["detected_roll"] != roll or assigned["student_id"] != student:
+            raise HTTPException(409, "This reading conflicts with the identity already recorded for this copy.")
+        return
+    save_identity(conn,sid,"confirmed",roll,student,None,user["id"],attempt_id)
+
+
 def resolve_identity(database, storage, sid, user, *, manual=None, selected_id=None, retry_of=None):
     with database.connect() as conn:
         row = found(conn.execute("""SELECT p.*,s.center_id,f.object_key,d.ocr_code,d.ocr_attempt_id FROM school_copies p
@@ -228,21 +272,11 @@ def resolve_identity(database, storage, sid, user, *, manual=None, selected_id=N
         state = ("confirmed" if manual else "matched") if student else "review"
         if not student and not code:
             code = "ROLL_NOT_IN_ROSTER"
-        reason = ISSUES[code].message if code else ""
         attempt_id = uuid4().hex
-        conn.execute("""INSERT INTO school_roll_diagnostics(submission_id,ocr_attempt_id,ocr_code) VALUES(?,?,?)
-                     ON CONFLICT(submission_id) DO UPDATE SET ocr_attempt_id=excluded.ocr_attempt_id,ocr_code=excluded.ocr_code""",
-                     (sid,attempt_id,code or None))
-        if student:
-            conn.execute("UPDATE submissions SET student_id=?,updated_at=? WHERE id=?", (student,now(),sid))
-            conn.execute("""UPDATE submissions SET status='PENDING',failure_code=NULL WHERE id=?
-                            AND status='FAILED' AND failure_code='ROLL_REVIEW'""",(sid,))
-        conn.execute("""UPDATE school_copies SET identity_state=?,detected_roll=?,reason=?,resolved_by=?,resolved_at=?
-                        WHERE submission_id=?""", (state,roll,reason,user["id"] if manual else "local-ocr",now(),sid))
+        result = save_identity(conn,sid,state,roll,student,code,user["id"] if manual else "local-ocr",attempt_id)
     if code and ISSUES[code].status >= 500:
         logging.getLogger(__name__).warning("Local roll OCR attempt %s failed: %s", attempt_id, code)
-    return identity_result({"identity_state":state,"detected_roll":roll,"reason":reason,
-                            "ocr_attempt_id":attempt_id,"ocr_code":code})
+    return result
 
 
 def install_school(app, database, storage, admin, teacher, writer):

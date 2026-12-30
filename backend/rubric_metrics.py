@@ -61,6 +61,14 @@ def event_inr(event):
     return cost * event["fx"] if isinstance(cost, (int,float)) and math.isfinite(cost) else None
 
 
+def inr_text(amount):
+    if amount is None:
+        return "Unavailable"
+    if 0 < abs(amount) < 0.0001:
+        return f"{amount:.4g}"
+    return f"{amount:,.4f}"
+
+
 def metric_table(events):
     headings = ["Stage / model","Started (IST)","Status","Input tokens","Output tokens","Total tokens","Elapsed (s)","Provider (s)","Cost (₹)"]
     def number(n, precision=0):
@@ -71,7 +79,7 @@ def metric_table(events):
         when = datetime.fromisoformat(e["started_at"]).astimezone(timezone(timedelta(hours=5,minutes=30)))
         values = [e.get("stage","Teacher rubric")+" · "+e["model"],when.strftime("%d %b %Y %H:%M:%S"),e["status"],
                   number(usage.get("prompt_tokens")),number(usage.get("completion_tokens")),number(usage.get("total_tokens")),
-                  number(e.get("elapsed"),2),number(e.get("provider_seconds"),2),number(event_inr(e),4)]
+                  number(e.get("elapsed"),2),number(e.get("provider_seconds"),2),inr_text(event_inr(e))]
         rows.append("<tr>"+"".join("<td>"+escape(x)+"</td>" for x in values)+"</tr>")
     return ('<div class="scroll"><table><thead><tr>'+''.join("<th>"+x+"</th>" for x in headings)
             +'</tr></thead><tbody>'+''.join(rows)+'</tbody></table></div>')

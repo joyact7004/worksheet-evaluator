@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 import httpx
 from PIL import Image
@@ -58,7 +59,7 @@ class SchoolTests(unittest.TestCase):
         k=self.req("POST",self.base+"/publish",{"revision":1})
         return k["key_version"]
 
-    def submit(self,key):
+    def submit(self,key,page_count=1):
         def put(url, *, headers,content,timeout):
             path=self.app.state.storage.path(unquote(urlsplit(url).path).split("/storage/")[1])
             path.parent.mkdir(parents=True,exist_ok=True)
@@ -67,7 +68,7 @@ class SchoolTests(unittest.TestCase):
         img=BytesIO()
         Image.new("RGB",(300,500),"white").save(img,"PNG")
         payload={"center_id":"c","test_id":self.tid,"class_id":self.section["A"],"key_version":key,
-                 "pages":[{"content_type":"image/png","data":base64.b64encode(img.getvalue()).decode()}]}
+                 "pages":[{"content_type":"image/png","data":base64.b64encode(img.getvalue()).decode()} for _ in range(page_count)]}
         with patch("httpx.put",side_effect=put):
             return self.req("POST","/public/submissions",payload)["submission_id"]
 
@@ -182,6 +183,92 @@ class SchoolTests(unittest.TestCase):
                 self.assertEqual(read_roll(b"image"),(None,code))
         with patch("backend.roll_ocr.subprocess.run",return_value=subprocess.CompletedProcess([],0,b"bad TSV")):
             self.assertEqual(read_roll(b"image"),(None,"OCR_INVALID_OUTPUT"))
+
+    def test_paid_roll_reads_use_one_crop_and_confirm_only_the_selected_match(self):
+        key = self.publish()
+        sid = self.submit(key,page_count=2)
+        rid = self.req("POST", "/lab/api/open/"+sid)["id"]
+        url = "/lab/api/runs/"+rid
+        with patch("backend.school.read_roll",return_value=(None,"OCR_TIMEOUT")):
+            self.req("POST",url+"/roll",expected=504)
+        models = self.req("GET","/lab/api/config")["models"]
+        self.assertIn("qwen/qwen3.7-flash",models)
+        raw = {"status":"readable","roll":"007"}
+        def reply(request_url, *, json, headers, timeout):
+            self.assertEqual(request_url,"https://openrouter.ai/api/v1/chat/completions")
+            self.assertEqual(json["model"],model)
+            parts = json["messages"][0]["content"]
+            self.assertEqual(len(parts),2)
+            self.assertEqual(parts[0]["text"],lab_engine.stage_prompt("school_roll"))
+            self.assertNotIn("Student A",parts[0]["text"])
+            image = base64.b64decode(parts[1]["image_url"]["url"].split(",")[1])
+            self.assertEqual(Image.open(BytesIO(image)).size,(300,150))
+            return httpx.Response(200,json={"provider":"mock","id":"sample","usage":{"cost":0.001,"total_tokens":53},
+                "choices":[{"message":{"content":lab_engine.encoded(raw)}}]})
+        with patch("backend.lab_engine.httpx.post",side_effect=reply) as provider, patch.dict(os.environ,LAB_INR_PER_USD="100"):
+            for model in models:
+                body = {"request_id":str(uuid4()),"model":model,"revision":0,"stage":"identify"}
+                aid = self.req("POST",url+"/attempts",body)["id"]
+                self.assertEqual(self.req("POST",url+"/attempts",body)["id"],aid)
+                self.assertTrue(self.fixture.worker.process_one())
+            self.assertEqual(provider.call_count,len(models))
+        state = self.req("GET",url)
+        self.assertEqual(state["school"]["identity_state"],"review")
+        attempt = next(a for a in state["attempts"] if a["id"]==aid)
+        self.assertEqual(attempt["output"]["student_name"],"Student A")
+        self.assertEqual(attempt["output"]["detected_roll"],"007")
+        self.assertEqual(attempt["input"]["identification_mode"],"school_roll")
+        self.assertEqual(attempt["usage"]["cost"],0.001)
+        report=self.client.get(url+"/benchmark.html",headers=self.admin).text
+        self.assertIn(f"₹{len(models)*0.1:.4f}",report)
+        self.assertIn("qwen/qwen3.7-flash",report)
+        self.req("PUT",url+"/selection",{"stage":"identify","ref":aid,"revision":0})
+        state=self.req("GET",url)
+        self.assertEqual(state["school"]["identity_state"],"confirmed")
+        self.assertEqual(state["selection"]["rubric"],"registered:"+key)
+        with patch.dict(os.environ,OPENROUTER_API_KEY=""), patch("backend.school.read_roll",return_value=("007","")) as local:
+            compare=url+"/roll?compare_id="+str(uuid4())
+            self.assertEqual(self.req("POST",compare)["student_name"],"Student A")
+            self.req("POST",compare)
+            local.assert_called_once()
+        self.req("POST",url+"/attempts",{"request_id":str(uuid4()),"model":model,"stage":"transcribe","revision":1})
+
+    def test_unclear_unknown_or_conflicting_model_roll_cannot_assign(self):
+        other=self.req("POST","/admin/school/students",{"class_id":self.section["A"],"name":"Other","roll":"008"})["id"]
+        sid=self.submit(self.publish())
+        rid=self.req("POST","/lab/api/open/"+sid)["id"]
+        url="/lab/api/runs/"+rid
+        for status,roll in [("unclear","007"),("missing",None),("readable","055"),("readable","007")]:
+            aid=self.req("POST",url+"/attempts",{"stage":"identify","revision":0,"model":"qwen/qwen3.7-flash","request_id":str(uuid4())})["id"]
+            result={"choices":[{"message":{"content":json.dumps({"status":status,"roll":roll})}}]}
+            with patch("backend.lab_engine.call_openrouter",return_value=result):
+                self.fixture.worker.process_one()
+            a=next(a for a in self.req("GET",url)["attempts"] if a["id"]==aid)
+            self.assertIsNone(a["usage"])
+            if roll=="007" and status=="readable":
+                self.req("POST",f"/admin/school/copies/{sid}/confirm",{"roll":"008","student_id":other})
+            else:
+                self.assertEqual(a["output"]["identity_state"],"review")
+            self.req("PUT",url+"/selection",{"stage":"identify","ref":aid,"revision":0},409)
+        self.assertEqual(self.req("GET",url)["school"]["detected_roll"],"008")
+
+    def test_model_roll_cost_when_header_or_model_output_fails(self):
+        rid=self.req("POST","/lab/api/open/"+self.submit(self.publish()))["id"]
+        url="/lab/api/runs/"+rid
+        for unreadable in (True,False):
+            aid=self.req("POST",url+"/attempts",{"stage":"identify","revision":0,"model":"qwen/qwen3.7-flash","request_id":str(uuid4())})["id"]
+            paid={"choices":[{"message":{"content":"invalid JSON"}}],"usage":{"cost":0.0004}}
+            with patch("backend.lab_engine.call_openrouter",return_value=paid) as provider:
+                if unreadable:
+                    with patch("backend.lab_engine.read_object",side_effect=FileNotFoundError()):
+                        self.fixture.worker.process_one()
+                    provider.assert_not_called()
+                else:
+                    self.fixture.worker.process_one()
+                    provider.assert_called_once()
+            a=next(a for a in self.req("GET",url)["attempts"] if a["id"]==aid)
+            self.assertEqual(a["status"],"failed")
+            self.assertEqual(a["usage"]["cost"],0 if unreadable else 0.0004)
 
     def test_legacy_failure_retry_and_attempt_history(self):
         sid=self.submit(self.publish())

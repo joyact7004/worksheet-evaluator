@@ -76,13 +76,15 @@ function show(title, body) {
   if (!$("viewer").open) $("viewer").showModal();
 }
 function currentSource() { return state.catalog.find(s => s.sha === state.selection.source); }
-const rupees = n => n == null ? "Unavailable" : "₹" + n.toLocaleString("en-IN", {maximumFractionDigits:4});
+const rupees = n => n == null ? "Unavailable" : "₹" + n.toLocaleString("en-IN",
+  n!==0 && Math.abs(n)<0.0001 ? {maximumSignificantDigits:4} : {maximumFractionDigits:4});
 function metricCost(a) { return a.usage?.cost == null ? null : a.usage.cost * a.fx; }
 function resultView(output) {
   const box = node("div");
   if(output.identity_state){
     box.append(node("p",output.test),node("p",[output.identity_state,output.detected_roll,output.student_name].filter(Boolean).join(" · ")));
     if(output.ocr_error)box.append(node("p",output.ocr_error.code+" · "+output.ocr_error.action,"hint"));
+    else if(output.reason)box.append(node("p",output.reason,"warning"));
     return box;
   }
   if (typeof output === "string") { box.append(node("pre", output, "out")); return box; }
@@ -125,6 +127,7 @@ async function refresh(id = runId) {
 }
 async function openCopy() {
   const ticket = ++opened; clearTimeout(poll); runId = null; state = null; pendingClick = null; busy = false;
+  delete modelChoice.schoolRoll;
   releaseURLs();
   $("worksheet").hidden = $("stageNav").hidden = true;
   const copy = copies.find(x => x.submission_id === $("sub").value);
@@ -223,7 +226,8 @@ function renderInput() {
       sel.onchange=safe(()=>attachBlob(img,url(sel.value)));box.append(sel);
     }
     box.append(img); safe(()=>attachBlob(img,url(1)))();
-    if(crop)box.append(node("p",state.catalog.length+" answer-key sources available for matching.","hint"),
+    if(crop && state.school)box.append(node("p","The test and answer key were selected at upload. Identification reads the roll number.","hint"));
+    else if(crop)box.append(node("p",state.catalog.length+" answer-key sources available for matching.","hint"),
       button("Manage answer-key sources",()=>{stage="rubric";render();}));
   } else if(stage==="rubric" && state.school){
     box.append(node("p","Teacher-published rubric pinned at upload.","hint"),
@@ -260,10 +264,12 @@ function render(){
     if(stage===s)b.setAttribute("aria-current","step");return b;
   }));
   $("stageTitle").textContent=names[stage];renderInput();
-  options($("model"),Object.entries(config.models),modelChoice[stage]);
-  const localRoll=Boolean(state.school && stage==="identify");
-  if(localRoll)options($("model"),[["local","Local OCR · section roster"]]);
-  $("model").disabled=localRoll;
+  const schoolRoll=Boolean(state.school && stage==="identify");
+  const models=Object.entries(config.models);
+  if(schoolRoll)models.unshift(["local","Local OCR · section roster (₹0)"]);
+  options($("model"),models,modelChoice[schoolRoll?"schoolRoll":stage]);
+  const localRoll=schoolRoll && $("model").value==="local";
+  $("model").disabled=busy;
   $("run").textContent=localRoll && state.school.retry_token ? "Retry local OCR" : "Run this step";
   $("run").disabled = busy || !config.configured || (stage==="rubric" && !currentSource()?.page_count) ||
     (stage==="grade" && !(selected.rubric && selected.transcribe));
@@ -271,12 +277,14 @@ function render(){
   if(localRoll){
     const issue=state.school.ocr_error;
     $("run").disabled=busy || (state.school.identity_state==="review" && !state.school.retry_token);
-    $("runHint").textContent=issue ? issue.code+" · "+issue.message+" "+issue.action :
+    $("runHint").textContent=issue ? issue.code+" · "+issue.message+" "+issue.action+" You can also choose a model to read this header." :
       "The selected test supplies the key. Only the roll number is read, at ₹0 model cost.";
     if(issue){
       const review=node("a","Open Roll review","ws-action");
       review.href="/lab/school#roll-review";$("input").append(review);
     }
+  }else if(schoolRoll){
+    $("runHint").textContent="Sends only the first-page header to "+config.models[$("model").value]+". OpenRouter usage and cost appear on this attempt.";
   }else if(state.school && ["grade","transcribe"].includes(stage) && !["matched","confirmed"].includes(state.school.identity_state)){
     $("run").disabled=true;$("runHint").textContent="Identify the student or confirm the roll in Class & teacher management.";
   }
@@ -289,13 +297,24 @@ function render(){
     const m=node("div",undefined,"metrics"), cost=metricCost(a);
     m.append(node("b",rupees(cost)),node("span",a.elapsed==null?"Time pending":a.elapsed.toFixed(2)+" s"),
       node("span",a.usage?.total_tokens==null?"Tokens —":a.usage.total_tokens.toLocaleString()+" tokens"));card.append(m);
-    if(cost!=null && a.model!=="Imported JSON")card.append(node("p","Converted at ₹"+a.fx+" / USD","meta"));
+    if(cost!=null && a.model!=="Imported JSON" && a.model!=="Local roll OCR")card.append(node("p","Converted at ₹"+a.fx+" / USD","meta"));
     if(a.error)card.append(node("p",a.error,"warning"));
     if(a.output!=null)card.append(resultView(a.output));
     card.append(button("Inspect attempt",()=>show(model+" · "+names[a.stage],node("pre",JSON.stringify({
       attempt:a.id,model:a.model,provider:a.provider,inputs:a.input,source_pdf_sha256:a.source_sha,
       generation_id:a.generation_id,usage:a.usage,output:a.output,raw_output:a.raw_output,error:a.error},null,2)))));
     if(a.status==="done"){
+      if(schoolRoll && (a.input.identification_mode==="school_roll" || a.output?.identity_state==="candidate")){
+        const resolved=["matched","confirmed"].includes(state.school.identity_state);
+        if(a.output?.identity_state==="candidate" && (!resolved || a.output.detected_roll===state.school.detected_roll)){
+          card.append(button(resolved?"Use output & continue":"Confirm student & continue",()=>choose(stage,a.id,"rubric")));
+        }else if(a.output?.identity_state==="candidate"){
+          card.append(node("p","This roll differs from the recorded student.","warning"));
+        }else{
+          const review=node("a","Open Roll review","ws-action");review.href="/lab/school#roll-review";card.append(review);
+        }
+        return card;
+      }
       if (stage==="rubric" && state.school) {
         card.append(node("p","Comparison only. Grading uses the teacher’s published rubric.","hint"));
         return card;
@@ -323,7 +342,10 @@ $("exportBenchmark").onclick=safe(async()=>{
   const a=node("a"), url=URL.createObjectURL(blob);
   a.href=url;a.download="lab-benchmark-"+id+".html";a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
 });
-$("model").onchange=()=>{modelChoice[stage]=$("model").value;};
+$("model").onchange=()=>{
+  modelChoice[state.school && stage==="identify"?"schoolRoll":stage]=$("model").value;
+  render();
+};
 $("close").onclick=()=>$("viewer").close();
 $("run").onclick=safe(async()=>{
   if(busy || !runId)return;
@@ -331,9 +353,11 @@ $("run").onclick=safe(async()=>{
   const id=runId, signature=[id,stage,$("model").value,state.revision].join("|");
   if(pendingClick?.signature!==signature)pendingClick={signature,key:crypto.randomUUID()};
   try{
-    if(state.school && stage==="identify"){
+    if(state.school && stage==="identify" && $("model").value==="local"){
       const retry=state.school.retry_token;
-      await api(base()+"/roll"+(retry?"?retry_of="+encodeURIComponent(retry):""),{method:"POST"});
+      const resolved=["matched","confirmed"].includes(state.school.identity_state);
+      const query=resolved?"?compare_id="+encodeURIComponent(pendingClick.key):(retry?"?retry_of="+encodeURIComponent(retry):"");
+      await api(base()+"/roll"+query,{method:"POST"});
     }
     else await api(base()+"/attempts",{method:"POST",json:{stage,model:$("model").value,revision:state.revision,request_id:pendingClick.key}});
     pendingClick=null;
