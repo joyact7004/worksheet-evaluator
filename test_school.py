@@ -1,6 +1,7 @@
 import base64
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -213,3 +214,48 @@ class SchoolTests(unittest.TestCase):
         with self.app.state.database.connect() as conn:
             for sid,student in [(before,old),(manually,replacement)]:
                 self.assertEqual(conn.execute("SELECT student_id FROM submissions WHERE id=?",(sid,)).fetchone()["student_id"], student)
+
+    def test_teacher_metering_survives_edits_reuse_and_export(self):
+        from backend.rubric_metrics import setup_section
+        self.publish()
+        good = {"id":"generated-1","provider":"test-provider","usage":{"cost":0.012,"total_tokens":120,
+                "prompt_tokens":90,"completion_tokens":30},"choices":[{"message":{"content":json.dumps(self.fixture.key)}}]}
+        bad = {**good, "usage":{"cost":0.003}, "choices":[{"finish_reason":"length"}]}
+        with patch.dict(os.environ,LAB_INR_PER_USD="100"), patch("backend.lab_engine.call_openrouter",side_effect=[bad,good]):
+            self.req("POST",self.base+"/parse",{"revision":2},502)
+            self.req("POST",self.base+"/parse",{"revision":3})
+        self.req("PUT",self.base+"/draft",{"revision":5,"rubric":self.fixture.key})
+        key = self.req("POST",self.base+"/publish",{"revision":6})["key_version"]
+        sid = self.submit(key)
+        rid = self.req("POST","/lab/api/open/"+sid)["id"]
+        endpoint="/lab/api/runs/"+rid
+        setup=self.req("GET",endpoint)["teacher_setup"]
+        self.assertFalse(setup["history_unknown"])
+        self.assertEqual({e["status"] for e in setup["events"]},{"done","failed"})
+        self.assertTrue(all(e["elapsed"]>=e["provider_seconds"]>=0 for e in setup["events"]))
+        report=self.client.get(endpoint+"/benchmark.html",headers=self.admin)
+        self.assertEqual(report.status_code,200)
+        self.assertIn("₹1.5000", report.text)
+        self.assertIn("0 attempts",report.text)
+        self.assertEqual(self.client.get(endpoint+"/benchmark.html",headers={"Authorization":"Bearer outside"}).status_code,404)
+        with self.app.state.database.connect() as c:
+            day=c.execute("SELECT submission_date FROM submissions WHERE id=?",(sid,)).fetchone()["submission_date"]
+        self.submit(key)
+        batch=self.req("POST","/admin/batches",{"date":day,"idempotency_key":"setup-metrics"})
+        self.assertEqual(batch["teacher_rubrics"],[setup])
+        from benchmark_report import collect, render
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            (job/"summary.json").write_text(json.dumps({"updated_at":"2026-12-29T12:00:00+00:00","counts":{}}))
+            (job/"teacher-rubrics.json").write_text(json.dumps(batch["teacher_rubrics"]))
+            desktop = render([collect(job)])
+            self.assertIn("Teacher rubric setup",desktop)
+            self.assertIn("₹1.5000",desktop)
+        self.tid=self.req("POST","/teacher/web/tests",{"course_id":self.course["A"],"title":"Second test"})["id"]
+        self.base="/teacher/web/tests/"+self.tid
+        other=self.publish()
+        rid=self.req("POST","/lab/api/open/"+self.submit(other))["id"]
+        reused=self.req("GET","/lab/api/runs/"+rid)["teacher_setup"]
+        self.assertEqual(reused["events"], setup["events"])
+        self.assertIn("2 recorded preparation attempts",setup_section([setup,reused,setup]))
+        self.assertIn("₹1.5000",setup_section([setup,reused,setup]))

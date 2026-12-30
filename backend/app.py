@@ -35,7 +35,7 @@ from .report_data import report_questions
 from .report_html import render_report
 from .submission_identity import UNKNOWN_NAME, UNKNOWN_CLASS, unassigned_class_id, match_class
 from .lab import LabWorker, install_lab
-from . import school
+from . import school, rubric_metrics
 
 
 TEACHER_COOKIE = "alc_teacher_session"
@@ -179,7 +179,9 @@ def create_app(settings=None):
                     item["school_key"] = {"id": pinned["key_id"], "sha": pinned["pdf_sha256"],
                         "url": storage.download_url(pinned["object_key"]), "key": json.loads(pinned["key_json"]),
                         "identity_state": pinned["identity_state"]}
-        return {"batch": batch, "items": items}
+        setup_keys = {item["worksheet_id"][7:] for item in items if item["worksheet_id"].startswith("school-")}
+        setups = [rubric_metrics.recorded_setup(conn, key, user["center_id"]) for key in sorted(setup_keys)]
+        return {"batch": batch, "items": items, "teacher_rubrics": [s for s in setups if s is not None]}
 
     def item_for_admin(conn, batch_id, submission_id, user, lock=False):
         sql = """SELECT i.*,s.worksheet_id,s.class_id FROM batch_items i

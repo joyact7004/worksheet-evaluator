@@ -463,6 +463,8 @@ def _run_api_batch(client, batch_id, registry, job_dir, workers, timeout, model,
     remote = RemoteBatch(client, batch_id, model, trace)
     registry = discover_keys(registry)
     batch = client.request("GET", f"/admin/batches/{batch_id}")
+    if batch.get("teacher_rubrics"):
+        write_json(job_dir / "teacher-rubrics.json", batch["teacher_rubrics"])
     batch = prepare_school_copies(remote, batch, registry, job_dir, trace)
     if any(needs_heading(item) for item in batch["items"]):
         resolve_local_tool("codex")

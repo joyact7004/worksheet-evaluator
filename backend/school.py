@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Annotated
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import Field, StringConstraints
 
 from . import lab_engine as engine
+from . import rubric_metrics
 from .models import ParsedKey, StrictModel
 from .security import now
 
@@ -393,14 +395,17 @@ def install_school(app, database, storage, admin, teacher, writer):
             conn.execute("""INSERT INTO lab_sources VALUES(?,?,?,?,?) ON CONFLICT(center_id,sha) DO NOTHING""",
                          (user["center_id"],digest,test["title"],key,count))
             # Possession of the exact PDF permits reuse of its existing normalized rubric.
-            saved=conn.execute("""SELECT key_json FROM parsed_keys WHERE pdf_sha256=? AND substr(worksheet_id,1,7)<>'school-'
+            saved=conn.execute("""SELECT id,key_json FROM parsed_keys WHERE pdf_sha256=? AND substr(worksheet_id,1,7)<>'school-'
                                   ORDER BY created_at DESC,id LIMIT 1""",(digest,)).fetchone()
-            prior=conn.execute("""SELECT k.key_json FROM school_test_versions v JOIN parsed_keys k ON k.id=v.key_id
+            prior=conn.execute("""SELECT k.id,k.key_json FROM school_test_versions v JOIN parsed_keys k ON k.id=v.key_id
                 JOIN school_tests t ON t.id=v.test_id JOIN school_courses c ON c.id=t.course_id
                 JOIN school_sections s ON s.class_id=c.class_id WHERE k.pdf_sha256=? AND s.center_id=?
-                ORDER BY CASE WHEN t.id=? THEN 0 ELSE 1 END,v.published_at DESC,v.key_id LIMIT 1""",
+                ORDER BY CASE WHEN t.id=? THEN 0 ELSE 1 END,CASE WHEN t.published_key=v.key_id THEN 0 ELSE 1 END,
+                         v.published_at DESC,v.key_id LIMIT 1""",
                 (digest,user["center_id"],tid)).fetchone()
             saved=prior or saved
+            rubric_metrics.set_origin(conn, tid, "Reused saved rubric" if saved else "Manually prepared rubric",
+                                      saved["id"] if saved else None)
             conn.execute("UPDATE school_tests SET pdf_sha=?,draft_json=?,revision=revision+1,parse_started=NULL WHERE id=?",
                          (digest,saved["key_json"] if saved else None,tid))
         return {"reused":bool(saved)}
@@ -417,6 +422,11 @@ def install_school(app, database, storage, admin, teacher, writer):
     def parse(tid: str,body: Revision,user=Depends(writer)):
         if not os.getenv("OPENROUTER_API_KEY"):
             raise HTTPException(503,"Configure the server's OpenRouter key or enter the rubric manually.")
+        try:
+            fx = rubric_metrics.exchange_rate()
+        except ValueError as exc:
+            raise HTTPException(503,"Configure a valid INR conversion rate.") from exc
+        event_id, model = uuid4().hex, "openai/gpt-6-luna"
         with database.connect(write=True) as conn:
             test=teacher_test(conn,tid,user,body.revision)
             source=found(conn.execute("SELECT * FROM lab_sources WHERE center_id=? AND sha=?",
@@ -425,9 +435,26 @@ def install_school(app, database, storage, admin, teacher, writer):
             if test["parse_started"] and test["parse_started"]>cutoff:
                 raise HTTPException(409,"Rubric generation is in progress.")
             conn.execute("UPDATE school_tests SET parse_started=?,revision=revision+1 WHERE id=?",(now(),tid))
+            conn.execute("""INSERT INTO school_rubric_generations(id,test_id,model,started_at,status,fx)
+                            VALUES(?,?,?,?,'running',?)""",(event_id,tid,model,now(),fx))
+        started = time.perf_counter()
+        provider_start = provider_seconds = None
+        result = {}
+        def finish(conn, status):
+            usage = result.get("usage")
+            if provider_start is None:
+                usage = {"cost":0,"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}
+            conn.execute("""UPDATE school_rubric_generations SET status=?,elapsed=?,provider_seconds=?,provider=?,
+                generation_id=?,usage_json=? WHERE id=?""",(status,time.perf_counter()-started,provider_seconds,
+                result.get("provider"),result.get("id"),engine.encoded(usage),event_id))
         try:
             images=engine.pdf_pages(engine.read_object(storage,source["object_key"]),render=True)
-            result=engine.call_openrouter("openai/gpt-6-luna",engine.stage_prompt("rubric"),images)
+            prompt=engine.stage_prompt("rubric")
+            provider_start = time.perf_counter()
+            try:
+                result=engine.call_openrouter(model,prompt,images)
+            finally:
+                provider_seconds=time.perf_counter()-provider_start
             choice=result["choices"][0]
             if choice.get("finish_reason") in ("length","error","content_filter"):
                 raise ValueError("Incomplete rubric")
@@ -435,8 +462,11 @@ def install_school(app, database, storage, admin, teacher, writer):
             with database.connect(write=True) as conn:
                 teacher_test(conn,tid,user,body.revision+1)
                 conn.execute("UPDATE school_tests SET draft_json=?,parse_started=NULL,revision=revision+1 WHERE id=?",(engine.encoded(value),tid))
+                rubric_metrics.set_origin(conn, tid, "Teacher-generated rubric")
+                finish(conn, "done")
         except Exception as exc:
             with database.connect(write=True) as conn:
+                finish(conn, "failed")
                 conn.execute("UPDATE school_tests SET parse_started=NULL WHERE id=? AND revision=?",(tid,body.revision+1))
             if isinstance(exc,HTTPException):
                 raise
@@ -476,4 +506,5 @@ def install_school(app, database, storage, admin, teacher, writer):
                          "teacher-v1",raw,engine.sha(raw.encode()),rubric.max_score,now()))
             conn.execute("UPDATE school_tests SET published_key=?,revision=revision+1 WHERE id=?",(key_id,tid))
             conn.execute("INSERT INTO school_test_versions VALUES(?,?,?,?)",(key_id,tid,user["id"],now()))
+            rubric_metrics.freeze(conn, key_id, tid)
         return {"key_version":key_id}

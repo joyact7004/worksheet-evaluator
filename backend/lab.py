@@ -4,7 +4,6 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-import math
 import os
 from pathlib import Path
 from threading import Event, Thread
@@ -16,7 +15,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from . import lab_engine as engine
-from . import school
+from . import school, rubric_metrics
 from .models import ParsedKey
 from .security import now
 
@@ -285,8 +284,31 @@ def install_lab(app, database, storage, admin, worker):
                 "SELECT * FROM lab_attempts WHERE run_id=? ORDER BY created_at,id", (rid,)).fetchall()]
             pinned=school.pinned_copy(conn,run["submission_id"])
             managed={k:pinned[k] for k in ("identity_state","detected_roll","reason","key_id")} if pinned else None
-            return {"id": rid, "selection": sel, "school":managed,"revision": run["revision"], "catalog": list(catalog.values()),
+            ref = sel.get("rubric","")
+            setup_key = pinned["key_id"] if pinned else (ref[11:] if ref.startswith("registered:") else None)
+            setup = rubric_metrics.recorded_setup(conn, setup_key, user["center_id"]) if setup_key else None
+            return {"id": rid, "selection": sel, "school":managed,"teacher_setup":setup,"revision": run["revision"], "catalog": list(catalog.values()),
                     "variants": variants, "attempts": attempts, "page_count": len(pages_for(conn, run))}
+
+    @app.get("/lab/api/runs/{rid}/benchmark.html")
+    def benchmark(rid: str, user=Depends(admin)):
+        from html import escape
+        view = state(rid, user)
+        attempts = [{**a,"started_at":a["started_at"] or a["created_at"]} for a in view["attempts"]]
+        costs = [rubric_metrics.event_inr(a) for a in attempts]
+        known = [v for v in costs if v is not None]
+        amount = f"₹{sum(known):,.4f}" if known or not attempts else "Unavailable"
+        coverage = " · partial cost" if len(known) != len(attempts) else ""
+        setup = view["teacher_setup"]
+        body = (f"<h1>Worksheet lab benchmark</h1><p>Run {escape(rid)}</p><h2>Lab experiment</h2>"
+                f"<p><strong>{amount}</strong> recorded model spend{coverage} · {len(attempts)} attempts.</p>"
+                +rubric_metrics.metric_table(attempts)+rubric_metrics.setup_section([setup] if setup else []))
+        return Response("""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+            <title>Worksheet lab benchmark</title><style>body{font:16px/1.5 'Segoe UI',sans-serif;color:#192b48;
+            margin:3vw}h1,h2{color:#24467c}section{border-top:2px solid #d8e3f2;margin-top:2rem}.scroll{overflow:auto}
+            table{border-collapse:collapse;width:100%}td,th{padding:.55rem;text-align:left;border-bottom:1px solid #d8e3f2}
+            th{background:#eaf1ff}@media print{body{font-size:10px}.scroll{overflow:visible}}</style><main>"""
+            +body+"</main></html>",media_type="text/html",headers=NO_STORE)
 
     @app.get("/lab/api/runs/{rid}/image/{page}")
     def preview(rid: str, page: int, crop: bool = False, user=Depends(admin)):
@@ -454,9 +476,10 @@ def install_lab(app, database, storage, admin, worker):
                 raise HTTPException(409,"Resolve this student's roll number before evaluating.")
             if not os.getenv("OPENROUTER_API_KEY"):
                 raise HTTPException(503, "Configure OPENROUTER_API_KEY on the service to run models.")
-            fx = float(os.getenv("LAB_INR_PER_USD", "92.31"))
-            if not math.isfinite(fx) or fx <= 0:
-                raise HTTPException(503, "Set a positive LAB_INR_PER_USD on the service.")
+            try:
+                fx = rubric_metrics.exchange_rate()
+            except ValueError as exc:
+                raise HTTPException(503, "Set a positive LAB_INR_PER_USD on the service.") from exc
             aid = uuid4().hex
             conn.execute("""INSERT INTO lab_attempts(id,run_id,request_id,stage,model,source_sha,input_json,
                 status,created_at,fx) VALUES(?,?,?,?,?,?,?,'queued',?,?)""",

@@ -58,3 +58,9 @@ uses separate tables and does not publish grades or replace registered rubrics.
 4. The lab and updated desktop batch runner use the server’s English Tesseract installation to match the roll within that section. This step uses zero model tokens. An uncertain read pauses grading for that copy. Open **Roll review** in school management, inspect the crop and confirm the student. A copy previously failed for roll review returns to pending for a new batch.
 
 Run the desktop app from the updated checkout, or rebuild its executable before using published tests in a desktop batch. Existing uploads without a selected test follow their original evaluation flow.
+
+### Benchmarking a teacher-prepared rubric
+
+After a teacher generates and publishes a rubric, open a submission for that test in the lab and choose **Export benchmark HTML**. **Lab experiment** lists model calls made during that experiment. **Teacher rubric setup** shows the recorded preparation attempts associated with the published version, including retries, elapsed time for PDF processing and generation, provider request time, and reported tokens and cost converted to INR at the rate saved with each call.
+
+The desktop benchmark includes the same setup measurements for the published rubrics referenced by its batches. Shared attempts appear once per report. A setup timestamp can precede the selected evaluation date. A fresh parse requested in the lab counts as a lab attempt, and loading a published rubric adds zero model cost. Earlier teacher calls and missing provider charges display as unavailable.

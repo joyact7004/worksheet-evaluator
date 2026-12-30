@@ -250,3 +250,17 @@ CREATE TABLE IF NOT EXISTS school_test_versions (
     key_id TEXT PRIMARY KEY REFERENCES parsed_keys(id), test_id TEXT NOT NULL REFERENCES school_tests(id),
     published_by TEXT NOT NULL REFERENCES users(id), published_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS school_rubric_generations (
+    id TEXT PRIMARY KEY, test_id TEXT NOT NULL REFERENCES school_tests(id), model TEXT NOT NULL,
+    started_at TEXT NOT NULL, status TEXT NOT NULL, fx DOUBLE PRECISION NOT NULL,
+    elapsed DOUBLE PRECISION, provider_seconds DOUBLE PRECISION, provider TEXT, generation_id TEXT, usage_json TEXT
+);
+CREATE INDEX IF NOT EXISTS school_generation_test ON school_rubric_generations(test_id);
+CREATE TABLE IF NOT EXISTS school_rubric_draft_origin (
+    test_id TEXT PRIMARY KEY REFERENCES school_tests(id), source_key TEXT REFERENCES parsed_keys(id),
+    origin TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS school_rubric_version_metrics (
+    key_id TEXT PRIMARY KEY REFERENCES parsed_keys(id), origin TEXT NOT NULL, history_unknown INTEGER NOT NULL,
+    event_ids TEXT NOT NULL
+);

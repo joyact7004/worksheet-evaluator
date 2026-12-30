@@ -11,7 +11,9 @@
 <section id="desk" hidden><header class="page-title"><p class="eyebrow">Evaluation</p><h1>Worksheet lab</h1><p>Compare model outputs, cost and time for each evaluation step.</p></header>
 <div class="filters"><label>Upload date<input type="date" id="date"></label><label>Student submission<select id="sub"></select></label></div>
 <p id="connection" class="notice" hidden></p><p id="empty" class="paper" hidden>No submissions on this date. Choose another upload date.</p>
-<section id="worksheet" hidden><div class="identity"><div><small>SELECTED WORKSHEET</small><h2 id="student"></h2><span id="subject"></span></div><div class="spend"><small>RECORDED MODEL SPEND</small><strong id="spend"></strong><span id="count"></span></div></div>
+<section id="worksheet" hidden><div class="identity"><div><small>SELECTED WORKSHEET</small><h2 id="student"></h2><span id="subject"></span></div><div class="spend"><small>LAB MODEL SPEND</small><strong id="spend"></strong><span id="count"></span></div></div>
+<div class="actions"><button type="button" id="exportBenchmark">Export benchmark HTML</button></div>
+<p id="teacherSetup" class="notice" hidden></p>
 <div class="work"><section class="paper inputs"><p class="kicker">STAGE INPUT</p><h2 id="stageTitle"></h2><div id="input"></div></section>
 <section class="paper controls"><p class="kicker">MODEL RUN</p><h2>Choose a model</h2><label>Inference model<select id="model"></select></label>
 <button class="primary" id="run">Run this step</button><p class="hint" id="runHint"></p><div id="pinned"></div></section></div>

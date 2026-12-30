@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 
 from batch_telemetry import BatchTelemetry, STEP_LABELS, TRACE_FILE, reported_usage
+from backend.rubric_metrics import setup_section
 
 
 # Standard USD rates per million tokens (uncached input, cached input, output).
@@ -127,6 +128,7 @@ def collect(directory):
     return dict(batch=directory.name, model=model or ("Codex default" if runs else "Unrecorded"),
                 date=date, wall=wall, wall_complete=wall_complete, legacy=not runs,
                 status=runs[-1]["state"] if runs else "historical", invocations=len(runs),
+                teacher_rubrics=read_json(directory / "teacher-rubrics.json") or [],
                 counts=counts, review=sum(bool(s.get("review_required")) for s in evaluated),
                 unknown_review=sum(s.get("review_required") is None for s in evaluated),
                 retries=sum(max(0, s["attempts"]-1) for s in summary.get("submissions", [])),
@@ -408,6 +410,7 @@ def render(runs):
 <title>Worksheet evaluation benchmark</title><style>{STYLE}</style></head><body><main><header><button onclick="window.print()">Print / PDF</button>
 <div class="meta">Aveti Learning Centres · {now}</div><h1>Worksheet evaluation benchmark</h1>
 <p>{len(runs)} batches · {len(known)} named models · recorded usage</p><div class="kpis">{kpis}</div></header>
+{setup_section([setup for r in runs for setup in r.get("teacher_rubrics", [])])}
 <section><h2>Overall cost and time by step</h2>
 <p>Estimated cost uses each recorded model’s rate when available and the reference rate otherwise.
 Step time sums worker durations, including parallel work. An asterisk marks partial timing or metering.</p>

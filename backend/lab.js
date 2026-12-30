@@ -239,6 +239,17 @@ function renderInput() {
 function render(){
   if(!state)return;
   const attempts=state.attempts, selected=state.selection, here=attempts.filter(a=>a.stage===stage);
+  const setup=state.teacher_setup;
+  $("teacherSetup").hidden=!setup;
+  if(setup){
+    const costs=setup.events.map(metricCost).filter(n=>n!=null);
+    const times=setup.events.map(e=>e.elapsed).filter(n=>n!=null);
+    const partial=setup.history_unknown || costs.length!==setup.events.length || times.length!==setup.events.length;
+    const cost=costs.length||!partial?rupees(costs.reduce((a,b)=>a+b,0)):"Unavailable";
+    const duration=times.length||!partial?times.reduce((a,b)=>a+b,0).toFixed(2)+" s":"Unavailable";
+    $("teacherSetup").textContent="Teacher rubric setup · "+cost+" recorded · "+duration+" measured · "+
+      setup.events.length+" recorded "+(setup.events.length===1?"attempt":"attempts")+". Reusing this version adds ₹0 in model charges."+(partial?" Some setup measurements are unavailable.":"");
+  }
   const known=attempts.map(metricCost).filter(n=>n!=null);
   $("spend").textContent=known.length?rupees(known.reduce((a,b)=>a+b,0)):(attempts.length?"Unavailable":"₹0");
   $("count").textContent=attempts.length+" attempts"+(known.length<attempts.length?" · partial cost":"");
@@ -298,6 +309,11 @@ $("loginForm").onsubmit=safe(async(e)=>{
   token=result.access_token;sessionStorage.setItem("alc.lab.token",token);await start();
 });
 $("date").onchange=safe(loadCopies);$("sub").onchange=safe(openCopy);
+$("exportBenchmark").onclick=safe(async()=>{
+  const id=runId, blob=await api(base()+"/benchmark.html",{blob:true});
+  const a=node("a"), url=URL.createObjectURL(blob);
+  a.href=url;a.download="lab-benchmark-"+id+".html";a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+});
 $("model").onchange=()=>{modelChoice[stage]=$("model").value;};
 $("close").onclick=()=>$("viewer").close();
 $("run").onclick=safe(async()=>{
