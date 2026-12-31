@@ -18,7 +18,7 @@ function renderPicker(){
 async function loadBatchPage(preferred){
   renderPicker();const version=++batchVersion;
   const list=await api(batchRoot);if(version!==batchVersion)return;
-  options($("batchList"),[["","Select a batch"],...list.map(b=>[b.id,b.title+" · "+b.copies+" copies · "+b.id.slice(0,6)])],preferred||cohort?.id||list[0]?.id);
+  options($("batchList"),[["","Select a batch"],...list.map(b=>[b.id,b.title+" · "+b.copies+" copies · "+b.id.slice(0,6)])],preferred||cohort?.id||list.find(b=>b.id===new URLSearchParams(location.search).get("batch"))?.id||list[0]?.id);
   $("batchCreate").open=!list.length;
   await openBatch();
 }
@@ -83,14 +83,15 @@ function renderTrial(){
     (costs.length?rupees(costs.reduce((a,b)=>a+b,0)):"Cost unavailable")+(costs.length&&costs.length<unique.length?" · partial":""),
     times.length?times.reduce((s,x)=>s+x.elapsed,0).toFixed(1)+" cumulative seconds":"Timing pending"
   ].join(" · "):members.length+" worksheets pending";
+  $("batchComparison").href="/lab/comparison?"+new URLSearchParams({batch:cohort.id,step,...(trial?{run:trial.id}:{})});
   $("batchDownload").disabled=!trial || batchBusy;
   $("batchUpload").disabled=!trial||batchBusy;
   const b=s=>s==null?"—":s.toFixed(1)+" s";
   const compares=cohort.trials.filter(t=>t.stage===step).map(t=>{
-    const scores=Object.values(t.ratings),correct=scores.filter(v=>v==="Correct").length;
-    const perCorrect=scores.length===t.units&&correct&&t.cost!=null?rupees(t.cost/correct):"—";
+    const scores=Object.values(t.ratings),correct=t.manual_accuracy?.correct??scores.filter(v=>v==="Correct").length,reviewed=t.manual_accuracy?.reviewed??scores.length;
+    const perCorrect=reviewed===t.units&&correct&&t.cost!=null?rupees(t.cost/correct):"—";
     return node("p",modelLabel(t.model)+" · "+t.id.slice(0,8)+" · inputs rev "+t.revision+" · "+
-      scores.length+"/"+t.units+" reviewed · "+(scores.length?(100*correct/scores.length).toFixed(1)+"% exact":"Accuracy pending")+
+      reviewed+"/"+t.units+" reviewed · "+(reviewed?(100*correct/reviewed).toFixed(1)+(t.manual_accuracy?"% step accuracy":"% overall verdict"):"Accuracy pending")+
       " · "+rupees(t.cost)+" · "+perCorrect+" per correct · "+b(t.seconds)+" cumulative · "+t.errors+" logged issues","batchRow");
   });
   $("batchCompare").replaceChildren(...(compares.length?compares:[node("p","No runs for this step yet.","hint")]));

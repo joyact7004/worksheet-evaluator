@@ -97,7 +97,8 @@ class BatchLabTests(unittest.TestCase):
             self.assertEqual(len([s for s in z.namelist() if s.endswith(".jpg")]),9)
             sheet=load_workbook(BytesIO(z.read("scorecard.xlsx")))
             self.assertEqual(sheet["Reviews"].max_row,10)
-            self.assertNotIn(two[0]["id"],z.read("report.html").decode())
+            self.assertNotIn(two[0]["id"],z.read("evidence.html").decode())
+            self.assertIn(two[0]["id"],z.read("report.html").decode())
         sheet["Reviews"]["C2"]="Correct";sheet["Reviews"]["C3"]="Major error"
         sheet["Error log"].append([one[1]["id"],"Roll","Wrong roll","Critical","8","7"])
         dest=BytesIO();sheet.save(dest)
@@ -128,3 +129,48 @@ class BatchLabTests(unittest.TestCase):
             self.req("PUT",self.url+"/review",{"stage":"identify","revision":0,"choices":{rows[0]["member_id"]:rows[0]["id"]}},409)
             self.assertEqual(self.state()["revision"],0)
             provider.assert_not_called()
+
+    def test_manual_matrix_roundtrips_and_rejects_conflicts(self):
+        self.create(2)
+        base=self.url+"/comparison"
+        client=self.fx.client
+        self.assertEqual(client.get(base,headers={"Authorization":"Bearer outside"}).status_code,404)
+        self.assertEqual(client.get(base).status_code,401)
+        initial=self.req("GET",base)
+        self.assertEqual(initial["trials"],[])
+        self.assertEqual(initial["criteria"]["identify"],["Correct roll number"])
+        original=initial["criteria"]["transcribe"]
+        self.req("PUT",base+"/criteria/transcribe",{"previous":original,"labels":["Characters correct"]})
+        self.req("PUT",base+"/criteria/transcribe",{"previous":original,"labels":["Other measure"]},409)
+        self.req("PUT",base+"/criteria/identify",{"previous":["Correct roll number"],"labels":["Other"]},422)
+        raw={"choices":[{"message":{"content":json.dumps({"roll":"007","status":"readable"})}}],"usage":{"cost":0}}
+        with patch("backend.lab_engine.call_openrouter",return_value=raw):
+            t1=self.start("identify",list(MODELS)[0]);self.drain()
+            t2=self.start("identify",list(MODELS)[1]);self.drain()
+        tr=self.req("GET",base)["trials"]
+        self.assertEqual(len(tr),2)
+        self.assertEqual(tr[0]["group"],tr[1]["group"])
+        self.assertEqual(tr[0]["units"][0]["cost"],0)
+        tid=t1.rsplit("/",1)[-1]
+        aids=[r["id"] for r in self.req("GET",t1)["results"]]
+        change={"trial":tid,"result":aids[0],"criterion":"Correct roll number","previous":None,"value":False}
+        self.req("PUT",base+"/ratings",{"changes":[change]})
+        self.req("PUT",base+"/ratings",{"changes":[change]})
+        self.req("PUT",base+"/ratings",{"changes":[{**change,"result":aids[1],"value":True},{**change,"value":True}]},409)
+        with self.archive(t1) as z:
+            wb=load_workbook(BytesIO(z.read("scorecard.xlsx")))
+            self.assertEqual(wb["Accuracy"]["C2"].value,"No")
+            self.assertIsNone(wb["Accuracy"]["C3"].value)
+            self.assertEqual(len(wb["Run charts"]._charts),2)
+            self.assertEqual(len(wb["Model comparison"]._charts),1)
+            self.assertEqual(len(wb["Model comparison"]._charts[0].series),2)
+            self.assertIn("report.html",z.namelist())
+        wb["Accuracy"]["C2"]="Yes";wb["Accuracy"]["C3"]="No"
+        out=BytesIO();wb.save(out)
+        self.assertEqual(client.post(t1+"/scores",headers=self.fx.admin,content=out.getvalue()).status_code,200)
+        after=next(t for t in self.req("GET",base)["trials"] if t["id"]==tid)
+        self.assertEqual([u["answers"]["Correct roll number"] for u in after["units"]],[True,False])
+        self.req("PUT",base+"/ratings",{"changes":[{**change,"previous":True,"value":None}]})
+        self.assertEqual(client.post(t1+"/scores",headers=self.fx.admin,content=out.getvalue()).status_code,409)
+        unknown={**change,"trial":t2.rsplit("/",1)[-1]}
+        self.req("PUT",base+"/ratings",{"changes":[unknown]},409)

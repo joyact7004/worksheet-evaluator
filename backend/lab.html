@@ -18,7 +18,7 @@
 <section id="batchWork" hidden><div class="paper"><h2 id="batchTitle"></h2><div class="filters"><label>Step<select id="batchStage"></select></label><label>Model<select id="batchModel"></select></label>
 <button class="primary" id="batchRun">Run on batch</button></div><p id="batchHint" class="hint"></p>
 <div class="sectionTitle"><h3>Runs for this step</h3><select id="batchHistory" aria-label="Run to inspect"></select></div><div id="batchMetrics" aria-live="polite"></div>
-<div class="actions"><button id="batchDownload">Download batch result</button><button id="batchUpload">Import scored Excel</button><input id="batchFile" type="file" accept=".xlsx" hidden></div><div id="batchResults"></div><h3>Compare runs for this step</h3><div id="batchCompare"></div></div>
+<div class="actions"><a class="ws-action" id="batchComparison">Open model comparison</a><button id="batchDownload">Download batch result</button><button id="batchUpload">Import scored Excel</button><input id="batchFile" type="file" accept=".xlsx" hidden></div><div id="batchResults"></div><h3>Compare runs for this step</h3><div id="batchCompare"></div></div>
 <div class="paper"><h2>Carry reviewed outputs forward</h2><p>Choose an output for each copy. Saving your choices prepares inputs for a later run.</p>
 <div class="filters"><label>Output to review<select id="batchReviewStage"></select></label><button id="batchFill">Choose outputs from displayed run</button></div>
 <div id="batchChoices"></div><div class="actions"><button class="primary" id="batchSave">Save reviewed selections</button></div></div></section></section>

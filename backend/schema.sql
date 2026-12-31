@@ -297,3 +297,13 @@ CREATE TABLE IF NOT EXISTS school_rubric_version_metrics (
     key_id TEXT PRIMARY KEY REFERENCES parsed_keys(id), origin TEXT NOT NULL, history_unknown INTEGER NOT NULL,
     event_ids TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS lab_accuracy_criteria (
+    batch_id TEXT NOT NULL REFERENCES lab_batches(id), stage TEXT NOT NULL, labels_json TEXT NOT NULL,
+    PRIMARY KEY(batch_id,stage)
+);
+CREATE TABLE IF NOT EXISTS lab_accuracy_answers (
+    trial_id TEXT NOT NULL REFERENCES lab_batch_trials(id), attempt_id TEXT NOT NULL REFERENCES lab_attempts(id),
+    criterion TEXT NOT NULL, answer INTEGER NOT NULL CHECK(answer IN (0,1)),
+    PRIMARY KEY(trial_id,attempt_id,criterion)
+);

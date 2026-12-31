@@ -65,19 +65,20 @@ def read_scores(data,tid,expected):
             if row[0] not in expected or row[3] not in ["","Minor","Major","Critical"]:
                 raise ValueError("Check the result IDs and severities in Error log.")
             errors.append(row)
-        return version,{"ratings":ratings,"errors":errors}
+        from .lab_comparison_excel import workbook_edits
+        return version,{"ratings":ratings,"errors":errors},workbook_edits(book,tid,expected)
     finally:
         book.close()
 
 
-def export_run(batch,trial,rows,storage,review=None):
+def export_run(batch,trial,rows,storage,review=None,*,comparison):
     saved=json.loads(review["review_json"]) if review else {"ratings":{},"errors":[]}
     dest=BytesIO()
     workbook_bytes=BytesIO()
     groups=defaultdict(list)
     for r in rows:
         groups[r["id"]].append(r)
-    sections=[]
+    sections=[];asset_paths={}
     with ZipFile(dest,"w",ZIP_DEFLATED) as archive, xlsxwriter.Workbook(workbook_bytes,{
             "in_memory":True,"strings_to_formulas":False,"strings_to_urls":False}) as wb:
         summary=wb.add_worksheet("Run"); reviews=wb.add_worksheet("Reviews")
@@ -125,11 +126,12 @@ def export_run(batch,trial,rows,storage,review=None):
                     for start in range(0,len(v) or 1,30000):
                         evidence.write_row(erow,0,[aid,copies,artifact,k]);evidence.write_string(erow,4,v[start:start+30000],wrap)
                         evidence.set_row(erow,min(180,18*(1+len(v[start:start+30000])//95+v[start:start+30000].count("\n"))));erow+=1
-            refs=[]
+            refs=[];asset_paths[copies]=[]
             for j,key in enumerate(ctx.get("pages",[]),1):
                 path=f"inputs/{aid}-p{j}.jpg"
                 try:
                     archive.writestr(path,engine.image_bytes(engine.read_object(storage,key),crop=trial["stage"]=="identify"))
+                    asset_paths[copies].append(path)
                     refs.append(f'<a href="{path}"><img src="{path}" alt="Input page {j}"></a>')
                 except Exception:
                     refs.append(f"<p>Input page {j} could not be included in this export.</p>")
@@ -137,7 +139,7 @@ def export_run(batch,trial,rows,storage,review=None):
                 try:
                     pdf=engine.read_object(storage,ctx["pdf"])
                     if engine.sha(pdf)!=ctx["source_sha"]:raise ValueError("Key changed")
-                    path=f"inputs/{aid}.pdf";archive.writestr(path,pdf);refs.append(f'<a href="{path}">Open original answer key PDF</a>')
+                    path=f"inputs/{aid}.pdf";archive.writestr(path,pdf);asset_paths[copies].append(path);refs.append(f'<a href="{path}">Open original answer key PDF</a>')
                 except Exception:
                     refs.append("<p>The original answer key could not be included in this export.</p>")
             for label,fields_ in artifacts:
@@ -145,7 +147,7 @@ def export_run(batch,trial,rows,storage,review=None):
                     refs.append("<details><summary>"+label+"</summary>"+render_fields(fields_)+"</details>")
             amount="Unavailable" if cost is None else "₹"+rubric_metrics.inr_text(cost)
             elapsed="Unavailable" if r["elapsed"] is None else f'{r["elapsed"]:.2f} s'
-            sections.append(f'<section><h2>{copies} · {escape(r["student"]) if len(items)==1 else "Shared key"}</h2>'
+            sections.append(f'<section id="{escape(aid)}"><h2>{copies} · {escape(r["student"]) if len(items)==1 else "Shared key"}</h2>'
                 f'<p>{escape(aid)} · {escape(r["status"])} · {amount} · {elapsed}</p><div class="grid">'
                 f'<div><h3>Inputs</h3>{"".join(refs)}{render_fields(artifacts[0][1])}</div>'
                 f'<div><h3>Response</h3>{render_fields(fields)}</div></div></section>')
@@ -170,8 +172,8 @@ def export_run(batch,trial,rows,storage,review=None):
                 (16,"Mean seconds per result",'=IF(ISNUMBER(B16),B16/B9,"")',seconds,sum(durations)/(n-1) if len(durations)==n-1 else "")]:
             summary.write(row,0,name);summary.write_formula(row,1,formula,style,cached)
         summary.write("A19","How to review",header)
-        for i,line in enumerate(["Open report.html alongside this workbook. Read each input and response.",
-                "Enter one verdict per result in Reviews. Leave uninspected results blank.",
+        for i,line in enumerate(["Open report.html for cross-model charts and evidence.html for this run’s original inputs.",
+                "Use Accuracy for stage-specific scoring. Reviews retains the original overall verdict.",
                 "Log each error separately with the result ID, question, severity and correction.",
                 "Cost per correct requires a full review. Missing charges leave cost totals blank.",
                 "In the Lab, choose reviewed outputs and save before launching another step."],19):
@@ -179,7 +181,14 @@ def export_run(batch,trial,rows,storage,review=None):
         summary.write_row(24,0,[trial["id"],review["version"] if review else ""]);summary.set_row(24,None,None,{"hidden":True})
         css="body{font:16px/1.5 system-ui;color:#163249;background:#edf3f8;max-width:1400px;margin:auto;padding:20px}header,section{background:white;padding:20px;margin:12px 0;border-radius:10px}header{background:#143957;color:white}.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}p{white-space:pre-wrap;overflow-wrap:anywhere}img{max-width:100%;max-height:550px}summary{cursor:pointer}@media(max-width:720px){.grid{display:block}}@media print{section{break-before:page}}"
         report=f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Batch results</title><style>{css}</style><header><h1>{escape(batch["title"])}</h1><p>{escape(trial["stage"])} · {escape(trial["model"])} · {len(rows)} copies · {len(groups)} unique results</p></header>'+''.join(sections)+'</html>'
-        archive.writestr("report.html",report)
+        from .lab_comparison import html_report
+        from .lab_comparison_excel import add_comparison
+        archive.writestr("evidence.html",report)
+        active=next(t for t in comparison["trials"] if t["id"]==trial["id"])
+        assets={u["id"]:asset_paths.get(", ".join(u["copies"]),[]) for t in comparison["trials"]
+                if t["step"]==active["step"] and t["group"]==active["group"] for u in t["units"]}
+        archive.writestr("report.html",html_report(comparison,trial["id"],assets))
+        add_comparison(wb,comparison,trial["id"])
     with ZipFile(dest,"a",ZIP_DEFLATED) as archive:
         archive.writestr("scorecard.xlsx",workbook_bytes.getvalue())
     return dest.getvalue()
