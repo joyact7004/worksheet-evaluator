@@ -159,20 +159,16 @@ function tick(v) {
 }
 function scatter(ts, id, print = false) {
   const valid = ts.filter(
-      (t) => done(t) && ['cost', 'time'].every((k) => measure(t, k).n === t.units.length),
-    ),
-    h = Math.max(250, valid.length * 28 + 65);
-  const s = draw(
-    720,
-    h,
-    'Mean cost in rupees versus mean time in seconds; select a model to inspect accuracy',
+    (t) => done(t) && ['cost', 'time'].every((k) => measure(t, k).n === t.units.length),
   );
-  const x0 = 65,
-    y0 = h - 44,
-    x1 = print ? 480 : 505,
-    y1 = 16,
-    dx = x1 - x0,
-    dy = y0 - y1;
+  const width = 560, h = 230;
+  const figure = el('figure', null, 'scatterFigure');
+  const s = draw(width, h, 'Mean cost in rupees versus mean time in seconds');
+  figure.append(s);
+  const legend = el('figcaption', null, 'modelLegend');
+  legend.setAttribute('aria-label', 'Model colors');
+  const x0 = 62, y0 = h - 46, x1 = width - 22, y1 = 16,
+    dx = x1 - x0, dy = y0 - y1;
   const xmax = scaleMax(Math.max(0, ...valid.map((t) => measure(t, 'cost').avg))),
     ymax = scaleMax(Math.max(0, ...valid.map((t) => measure(t, 'time').avg)));
   for (let i = 0; i <= 4; i++) {
@@ -190,49 +186,39 @@ function scatter(ts, id, print = false) {
   });
   if (!valid.length) {
     txt(s, (x0 + x1) / 2, (y0 + y1) / 2, 'Awaiting complete cost and time', { 'text-anchor': 'middle' });
-    return s;
+    return figure;
   }
-  const marks = [];
-  valid.forEach((t, i) => {
+  for (const t of valid) {
     const c = measure(t, 'cost').avg,
       sec = measure(t, 'time').avg,
       x = x0 + (dx * c) / xmax,
       y = y0 - (dy * sec) / ymax,
       sc = score(t),
       active = t.id === id;
-    if (active || print) {
-      const boxX = x1 + 21,
-        boxY = print ? 12 + (i * (h - 36)) / valid.length : Math.min(h - 55, Math.max(8, y - 20)),
-        height = print ? 24 : 42;
-      line(s, x, y, boxX, boxY + height / 2, t.color, { 'stroke-width': 1.4 });
-      s.append(svg('rect', { x: boxX, y: boxY, width: 181, height, rx: 5, fill: 'white', stroke: t.color }));
-      txt(s, boxX + 7, boxY + 16, print ? t.name + ' · ' + pct(sc) : t.name, {
-        'font-size': print ? 11 : 13,
-        fill: t.color,
-        'font-weight': 700,
-      });
-      if (!print)
-        txt(s, boxX + 7, boxY + 33, pct(sc) + ' · ' + sc.n + '/' + sc.total + ' reviewed', {
-          'font-size': 12,
-        });
+    function pick() {
+      choose(t);
+      render();
+      const selected = $('scatter').querySelector('.modelKey[aria-pressed="true"]');
+      selected?.focus({ preventScroll: true });
     }
+    const item = print ? el('span', null, 'modelKey') : button('', pick, 'modelKey');
+    if (!print) item.setAttribute('aria-pressed', String(active));
+    const swatch = el('i', null, 'dot');
+    swatch.style.backgroundColor = t.color;
+    item.append(swatch, el('span', t.name));
+    legend.append(item);
     const p = svg('circle', {
       cx: x,
       cy: y,
-      r: active ? 7 : 6,
+      r: active ? 7.5 : 6,
       fill: t.color,
-      stroke: 'white',
+      stroke: active ? '#162d49' : 'white',
       'stroke-width': 2,
-      tabindex: print ? -1 : 0,
-      role: 'button',
+      ...(print ? {} : { tabindex: 0, role: 'button', 'aria-pressed': active }),
       'aria-label': t.name + ' · ' + money(c) + ' · ' + seconds(sec) + ' · ' + pct(sc),
     });
     p.append(svg('title', {}, t.name + ' · ' + money(c) + ' · ' + seconds(sec) + ' · ' + pct(sc)));
     if (!print) {
-      const pick = () => {
-        choose(t);
-        render();
-      };
       p.onclick = pick;
       p.onkeydown = (e) => {
         if (['Enter', ' '].includes(e.key)) {
@@ -242,10 +228,10 @@ function scatter(ts, id, print = false) {
       };
       p.style.cursor = 'pointer';
     }
-    marks.push(p);
-  });
-  s.append(...marks);
-  return s;
+    s.append(p);
+  }
+  figure.append(legend);
+  return figure;
 }
 function accuracy(ts, id, print = false) {
   const box = el('div');
@@ -310,7 +296,7 @@ function bars(t, k) {
           width: ww,
           height: Math.max(1.5, height),
           rx: 2,
-          fill: isCost ? '#2969b1' : '#23836c',
+          fill: isCost ? '#c65b25' : '#3478b6',
         });
         r.append(svg('title', {}, labelUnit(t, u, start + i) + ' · ' + format(v)));
         s.append(r);
@@ -611,7 +597,7 @@ function render() {
   $('accuracy').replaceChildren(accuracy(ts, current));
   $('plotHint').textContent =
     (groups.length > 1 ? 'Runs with different model inputs are in separate comparison sets. ' : '') +
-    'Points use mean INR and mean seconds per unit. Only finished runs with both metrics for every unit appear. Select a point or a model in the accuracy chart.';
+    'Points use mean INR and mean seconds per unit. Only finished runs with both metrics for every unit appear. Select a point, a legend entry, or a model in the accuracy chart.';
   $('runTitle').textContent = t ? t.name + ' · per-unit results' : 'No runs for this step';
   $('runDate').textContent = t ? timeLabel(t) + ' · ' + t.id.slice(0, 8) : '';
   $('runDownload').hidden = !online || !t;

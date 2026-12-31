@@ -29,8 +29,8 @@ def add_comparison(wb, data, trial_id):
         {
             "font_size": 19,
             "bold": True,
-            "font_color": "#15385A",
-            "bg_color": "#E7F1FA",
+            "font_color": "#9A3F14",
+            "bg_color": "#FFF0E6",
             "num_format": '"₹"0.0000',
         }
     )
@@ -38,8 +38,8 @@ def add_comparison(wb, data, trial_id):
         {
             "font_size": 19,
             "bold": True,
-            "font_color": "#145E4D",
-            "bg_color": "#E5F4EE",
+            "font_color": "#245B94",
+            "bg_color": "#E7F1FD",
             "num_format": "0.00",
         }
     )
@@ -276,8 +276,8 @@ def add_comparison(wb, data, trial_id):
         metrics.write(i, 1, u["cost"], money)
         metrics.write(i, 2, u["time"], sec)
     for col, what, color, cell, f in [
-        (1, "Cost (INR)", "#2969B1", "E2", big_money),
-        (2, "Time (s)", "#23836C", "M2", big_time),
+        (1, "Cost (INR)", "#C65B25", "E2", big_money),
+        (2, "Time (s)", "#3478B6", "M2", big_time),
     ]:
         chart = wb.add_chart({"type": "column"})
         chart.add_series(
