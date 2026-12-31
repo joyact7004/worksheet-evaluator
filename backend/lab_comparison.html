@@ -93,6 +93,16 @@ a {color:var(--blue)}
 @media screen and (max-width:520px) {
   .scatterFigure .plot text {font-size:17px}
 }
+.questionReviews fieldset {margin:0 0 10px;border:1px solid var(--line);border-radius:8px;padding:10px;min-width:0}
+.questionReviews legend {color:var(--navy);font-weight:700}
+.questionFields {display:grid;grid-template-columns:1fr 1fr minmax(90px,.45fr);gap:9px;margin-top:8px}
+.questionReviews label {display:grid;gap:4px;font-size:13px;font-weight:600;color:var(--muted)}
+.questionFields .out {color:var(--navy);font-weight:400}
+.questionReviews textarea,.addQuestion input {min-width:0;width:100%;font:inherit;border:1px solid #b8cadb;border-radius:5px;padding:6px}
+.addQuestion {display:flex;gap:8px;align-items:end}
+.questionReviews {min-width:min(50vw,480px)}
+@media screen and (max-width:650px){.questionFields{grid-template-columns:1fr}}
+@media print {.questionReviews fieldset{break-inside:avoid}.questionReviews label{font-size:10px}.questionReviews{min-width:0}}
 @page {size:A4 landscape;margin:10mm}
 @media print {
   * {-webkit-print-color-adjust:exact;print-color-adjust:exact}

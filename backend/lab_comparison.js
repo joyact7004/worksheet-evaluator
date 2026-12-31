@@ -12,6 +12,7 @@ let data,
   current,
   saving = false;
 const preferred = new Map(),
+  addedQuestions = new Map(),
   changes = new Map(),
   urls = new Set();
 const el = (tag, text, cls) => {
@@ -63,6 +64,7 @@ function answer(t, u, k) {
 }
 const done = (t) => t.units.length > 0 && t.units.every((u) => !['running', 'queued'].includes(u.status));
 function score(t) {
+  if (t.step === 'transcribe') return transcriptionScore(t, t.units);
   let yes = 0,
     n = 0;
   for (const u of t.units) {
@@ -73,6 +75,28 @@ function score(t) {
     }
   }
   return { yes, n, total: t.units.length, p: n ? yes / n : null };
+}
+const reviewKey = (t, u, q) => JSON.stringify([t.id, u.id, 'question', q]);
+function questionIds(t, u) {
+  return [...new Set([...Object.keys(u.questions || {}), ...(addedQuestions.get(u.id) || [])])];
+}
+function questionReview(t, u, q) {
+  const edit = changes.get(reviewKey(t, u, q));
+  return edit ? edit.value : u.questionReviews?.[q];
+}
+function transcriptionScore(t, units) {
+  let points = 0, n = 0, total = 0;
+  for (const u of units) for (const q of questionIds(t, u)) {
+    total++;
+    const v = questionReview(t, u, q)?.score;
+    if (v != null) { n++; points += v; }
+  }
+  return { points, n, total, p: n ? points / (5 * n) : null };
+}
+function reviewCoverage(t, sc) {
+  if (t.step === 'transcribe') return (sc.n ? (sc.points / sc.n).toFixed(2) + '/5 · ' : '') +
+    sc.n + '/' + sc.total + ' questions scored';
+  return sc.yes + ' correct · ' + sc.n + '/' + sc.total + ' reviewed';
 }
 function measure(t, k) {
   const a = t.units.map((u) => u[k]).filter((v) => Number.isFinite(v));
@@ -100,7 +124,7 @@ function cohorts(s) {
 }
 function runs(s, g) {
   const by = new Map();
-  for (const t of data.trials.filter((x) => x.step === s && x.group === g)) {
+  for (const t of data.trials.filter((x) => x.step === s && (!g || x.group === g))) {
     if (!by.has(t.model)) by.set(t.model, []);
     by.get(t.model).push(t);
   }
@@ -110,13 +134,12 @@ function runs(s, g) {
 }
 function choose(t) {
   step = t.step;
-  group = t.group;
   current = t.id;
   preferred.set(key(step, group, t.model), t.id);
 }
 function view(s) {
   step = s;
-  group = data.trials.filter((t) => t.step === s).at(-1)?.group;
+  group = '';
   current = runs(s, group)[0]?.id;
   render();
 }
@@ -158,9 +181,10 @@ function tick(v) {
   return v === 0 ? '0' : Number(v.toPrecision(3)).toString();
 }
 function scatter(ts, id, print = false) {
-  const valid = ts.filter(
-    (t) => done(t) && ['cost', 'time'].every((k) => measure(t, k).n === t.units.length),
-  );
+  const points = ts.map(t => {
+    const paired = t.units.filter(u => Number.isFinite(u.cost) && Number.isFinite(u.time));
+    return { t, n: paired.length, c: measure({units:paired}, 'cost').avg, sec: measure({units:paired}, 'time').avg };
+  });
   const width = 560, h = 230;
   const figure = el('figure', null, 'scatterFigure');
   const s = draw(width, h, 'Mean cost in rupees versus mean time in seconds');
@@ -169,8 +193,8 @@ function scatter(ts, id, print = false) {
   legend.setAttribute('aria-label', 'Model colors');
   const x0 = 62, y0 = h - 46, x1 = width - 22, y1 = 16,
     dx = x1 - x0, dy = y0 - y1;
-  const xmax = scaleMax(Math.max(0, ...valid.map((t) => measure(t, 'cost').avg))),
-    ymax = scaleMax(Math.max(0, ...valid.map((t) => measure(t, 'time').avg)));
+  const xmax = scaleMax(Math.max(0, ...points.map(p => p.c || 0))),
+    ymax = scaleMax(Math.max(0, ...points.map(p => p.sec || 0)));
   for (let i = 0; i <= 4; i++) {
     const x = x0 + (dx * i) / 4,
       y = y0 - (dy * i) / 4;
@@ -184,14 +208,11 @@ function scatter(ts, id, print = false) {
     transform: 'rotate(-90 14 ' + (y0 + y1) / 2 + ')',
     'text-anchor': 'middle',
   });
-  if (!valid.length) {
-    txt(s, (x0 + x1) / 2, (y0 + y1) / 2, 'Awaiting complete cost and time', { 'text-anchor': 'middle' });
-    return figure;
-  }
-  for (const t of valid) {
-    const c = measure(t, 'cost').avg,
-      sec = measure(t, 'time').avg,
-      x = x0 + (dx * c) / xmax,
+  if (!points.some(p => p.n))
+    txt(s, (x0 + x1) / 2, (y0 + y1) / 2, 'Awaiting paired cost and time', { 'text-anchor': 'middle' });
+  const marks = [];
+  for (const {t, n, c, sec} of points) {
+    const x = x0 + (dx * c) / xmax,
       y = y0 - (dy * sec) / ymax,
       sc = score(t),
       active = t.id === id;
@@ -206,11 +227,22 @@ function scatter(ts, id, print = false) {
     const swatch = el('i', null, 'dot');
     swatch.style.backgroundColor = t.color;
     item.append(swatch, el('span', t.name));
+    const groups = cohorts(t.step);
+    if (groups.length > 1) item.append(el('small', 'Set ' + (groups.indexOf(t.group) + 1)));
+    if (!n) {
+      const missing = ['cost','time'].filter(k => !t.units.some(u => Number.isFinite(u[k])));
+      item.append(el('small', missing.length ? missing.join(' and ') + ' unavailable' : 'No paired measurements'));
+    }
+    else if (n < t.units.length) item.append(el('small', n + '/' + t.units.length + ' measured'));
     legend.append(item);
+    if (!n) continue;
+    // Paint wider outer rings first so coincident models remain visible at their true coordinates.
+    const neighbors = marks.filter(m => Math.hypot(m.x - x, m.y - y) < 10);
+    const radius = neighbors.length ? Math.max(...neighbors.map(m => m.radius)) + 3 : 6;
     const p = svg('circle', {
       cx: x,
       cy: y,
-      r: active ? 7.5 : 6,
+      r: radius,
       fill: t.color,
       stroke: active ? '#162d49' : 'white',
       'stroke-width': 2,
@@ -228,8 +260,9 @@ function scatter(ts, id, print = false) {
       };
       p.style.cursor = 'pointer';
     }
-    s.append(p);
+    marks.push({x, y, radius, p});
   }
+  marks.sort((a,b) => b.radius - a.radius).forEach(m => s.append(m.p));
   figure.append(legend);
   return figure;
 }
@@ -258,7 +291,7 @@ function accuracy(ts, id, print = false) {
     fill.style.width = (sc.p || 0) * 100 + '%';
     fill.style.background = t.color;
     tr.append(fill);
-    b.append(row, tr, el('small', sc.yes + ' correct · ' + sc.n + '/' + sc.total + ' reviewed'));
+    b.append(row, tr, el('small', reviewCoverage(t, sc)));
     box.append(b);
   });
   return box;
@@ -353,11 +386,73 @@ function rating(t, u, k, v) {
       : 'Review edited. Download reviewed HTML to keep this copy.',
   );
 }
+function editQuestion(t, u, q, draft) {
+  const previous = u.questionReviews?.[q] || null;
+  const value = draft.wrong_words || draft.remarks || draft.score != null ? draft : null;
+  const id = reviewKey(t, u, q);
+  if (['wrong_words','remarks','score'].every(k => (previous?.[k] ?? null) === (value?.[k] ?? null))) changes.delete(id);
+  else changes.set(id, {trial:t.id, result:u.id, question:q, previous, value});
+  $('save').disabled = !changes.size || saving;
+  $('refresh').disabled = changes.size > 0 || saving;
+  note(online ? 'Review edited. Save accuracy to Lab to keep these changes.' : 'Review edited. Download reviewed HTML to keep this copy.');
+}
+function questionEditor(t, u, tag, print) {
+  const box = el('div', null, 'questionReviews');
+  const draft = q => ({wrong_words:'', remarks:'', score:null, ...questionReview(t,u,q)});
+  const addRow = q => {
+    const row = el('fieldset'), title = el('legend', 'Question ' + q);
+    row.append(title);
+    const excerpt = u.questions?.[q];
+    if (excerpt) row.append(el('p', excerpt, 'out'));
+    else row.append(el('small', 'No matching transcript excerpt. See the full response.'));
+    const fields = el('div', null, 'questionFields');
+    for (const [key, name] of [['wrong_words','Wrongly transcribed words'],['remarks','Remarks'],['score','Score out of 5']]) {
+      const label = el('label', name), value = draft(q)[key];
+      if (print) label.append(el('span', key === 'score' ? (value == null ? 'Unscored' : value + ' / 5') : (value || '—'), 'out'));
+      else {
+        const input = el(key === 'score' ? 'select' : 'textarea');
+        if (key === 'score') {
+          input.add(new Option('Unscored',''));
+          for (let v=0; v<=5; v++) input.add(new Option(v + ' / 5', String(v)));
+        } else { input.rows=2; input.maxLength=key==='remarks'?10000:4000; }
+        input.value = value ?? '';
+        input.setAttribute('aria-label', tag + ' · Question ' + q + ' · ' + name);
+        input.disabled = saving || ['running','queued'].includes(u.status);
+        input[key === 'score' ? 'onchange' : 'oninput'] = () => {
+          const v = key === 'score' ? (input.value === '' ? null : Number(input.value)) : input.value;
+          editQuestion(t,u,q,{...draft(q),[key]:v});
+          if (key === 'score') refreshCharts(runs(step,group));
+        };
+        label.append(input);
+      }
+      fields.append(label);
+    }
+    row.append(fields);
+    return row;
+  };
+  const rows = el('div');
+  questionIds(t,u).forEach(q => rows.append(addRow(q)));
+  box.append(rows);
+  if (!print && !['running','queued'].includes(u.status)) {
+    const label = el('label', 'Question number or ID'), input=el('input');
+    input.maxLength=120; label.append(input);
+    const add=button('Add question', () => {
+      const q=input.value.trim().toLowerCase();
+      if (!q || questionIds(t,u).includes(q)) { input.setCustomValidity('Enter a new question ID.'); input.reportValidity(); return; }
+      const ids=addedQuestions.get(u.id) || new Set(); ids.add(q); addedQuestions.set(u.id,ids);
+      rows.append(addRow(q)); input.value=''; refreshCharts(runs(step,group));
+      rows.lastElementChild.querySelector('textarea').focus();
+    });
+    input.oninput=()=>input.setCustomValidity('');
+    const controls=el('div', null, 'addQuestion'); controls.append(label,add); box.append(controls);
+  }
+  return box;
+}
 function table(t, print = false) {
   const table = el('table'),
     head = table.createTHead().insertRow(),
     keys = data.criteria[t.step];
-  ['Unit', 'Result', ...keys].forEach((x) => head.append(el('th', x)));
+  ['Unit', 'Result', ...(t.step === 'transcribe' ? ['Question reviews'] : keys)].forEach((x) => head.append(el('th', x)));
   const body = table.createTBody();
   t.units.forEach((u, i) => {
     const row = body.insertRow(),
@@ -446,6 +541,12 @@ function table(t, print = false) {
         }
       col.append(d);
     }
+    if (t.step === 'transcribe') {
+      for (const [label,value] of Object.entries(u.answers))
+        col.append(el('p','Earlier review · ' + label + ': ' + (value ? 'Yes' : 'No'),'hint'));
+      row.insertCell().append(questionEditor(t,u,tag,print));
+      return;
+    }
     for (const [j, k] of keys.entries()) {
       const cell = row.insertCell(),
         val = answer(t, u, k);
@@ -497,13 +598,15 @@ function matrix(ts, print = false) {
   }
   const body = tab.createTBody(),
     labels = data.criteria[ts[0].step];
-  ts[0].units.forEach((u, i) => {
+  const copies = [...new Set(ts.flatMap(t => t.units.map(u => u.copies.join(', '))))];
+  copies.forEach((copy, i) => {
     const row = body.insertRow();
-    row.insertCell().textContent = labelUnit(ts[0], u, i);
+    row.insertCell().textContent = ts[0].step === 'rubric' ? 'Key · ' + copy : copy;
     for (const t of ts) {
-      const target = t.units[i],
-        cell = row.insertCell(),
-        a = labels.map((k) => answer(t, target, k)),
+      const target = t.units.find(u => u.copies.join(', ') === copy), cell = row.insertCell();
+      if (!target) { cell.textContent = '—'; continue; }
+      if (t.step === 'transcribe') { cell.textContent=reviewCoverage(t,transcriptionScore(t,[target])); continue; }
+      const a = labels.map((k) => answer(t, target, k)),
         n = a.filter((v) => v !== null).length;
       cell.textContent =
         n === labels.length
@@ -522,6 +625,11 @@ function revoke() {
   for (const u of urls) URL.revokeObjectURL(u);
   urls.clear();
 }
+function refreshCharts(ts) {
+  $('matrix').replaceChildren(matrix(ts));
+  $('scatter').replaceChildren(scatter(ts,current));
+  $('accuracy').replaceChildren(accuracy(ts,current));
+}
 function render() {
   revoke();
   $('tabs').replaceChildren(
@@ -539,7 +647,7 @@ function render() {
   $('stepTitle').textContent = data.steps[step];
   $('scopeHint').textContent = ts.length + ' model' + (ts.length === 1 ? '' : 's');
   $('editor').hidden = true;
-  $('config').hidden = !online || step === 'identify';
+  $('config').hidden = !online || ['identify','transcribe'].includes(step);
   $('save').hidden = !online;
   $('save').disabled = !changes.size || saving;
   $('import').hidden = !online;
@@ -556,7 +664,7 @@ function render() {
     sels.append(
       select(
         'Matching inputs',
-        groups.map((g, i) => [g, 'Input set ' + (i + 1) + ' · ' + g.slice(0, 6)]),
+        [['','All input sets'], ...groups.map((g, i) => [g, 'Input set ' + (i + 1) + ' · ' + g.slice(0, 6)])],
         group,
         (v) => {
           group = v;
@@ -578,7 +686,7 @@ function render() {
       ),
     );
     const history = data.trials
-      .filter((v) => v.step === step && v.group === group && v.model === t.model)
+      .filter((v) => v.step === step && (!group || v.group === group) && v.model === t.model)
       .reverse();
     sels.append(
       select(
@@ -592,12 +700,10 @@ function render() {
       ),
     );
   }
-  $('matrix').replaceChildren(matrix(ts));
-  $('scatter').replaceChildren(scatter(ts, current));
-  $('accuracy').replaceChildren(accuracy(ts, current));
+  refreshCharts(ts);
   $('plotHint').textContent =
-    (groups.length > 1 ? 'Runs with different model inputs are in separate comparison sets. ' : '') +
-    'Points use mean INR and mean seconds per unit. Only finished runs with both metrics for every unit appear. Select a point, a legend entry, or a model in the accuracy chart.';
+    (groups.length > 1 ? 'Filter by input set for a like-for-like comparison. ' : '') +
+    'Points average copies with both cost and time. Overlapping points use rings. Select a model in the legend to inspect its run.';
   $('runTitle').textContent = t ? t.name + ' · per-unit results' : 'No runs for this step';
   $('runDate').textContent = t ? timeLabel(t) + ' · ' + t.id.slice(0, 8) : '';
   $('runDownload').hidden = !online || !t;
@@ -607,9 +713,11 @@ function render() {
   $('rule').textContent =
     step === 'identify'
       ? 'Yes means the model identified the correct roll number. Select the same answer again to clear it. Unreviewed copies are excluded.'
+      : step === 'transcribe' ? 'Score each question from 0 to 5. Each scored question has equal weight. A blank score stays unreviewed. Add any missing question by ID.'
       : 'A unit is correct when every criterion is Yes. Only fully reviewed units enter the percentage. Select an answer again to clear it.';
 }
 function start(focus) {
+  group = '';
   const t = data.trials.find((t) => t.id === focus) || data.trials.at(-1);
   if (t) choose(t);
   else step = 'identify';
@@ -633,7 +741,7 @@ $('runDownload').onclick = guard(async () => {
 function snapshot() {
   const clone = template.cloneNode(true),
     p = clone.querySelector('#report-payload');
-  p.textContent = JSON.stringify({ data, focus: current, edits: [...changes.values()] }).replace(
+  p.textContent = JSON.stringify({ ...payload, packaged:false, data, focus: current, edits: [...changes.values()] }).replace(
     /</g,
     '\\u003c',
   );
@@ -651,10 +759,10 @@ async function saveCells(cells) {
   saving = true;
   render();
   try {
-    await request(endpoint + '/ratings', { changes: cells });
+    await request(endpoint + '/ratings', { changes: cells.filter(c => !('question' in c)), questions: cells.filter(c => 'question' in c) });
     data = await request(endpoint);
     for (const cell of cells) {
-      const k = JSON.stringify([cell.trial, cell.result, cell.criterion]);
+      const k = JSON.stringify('question' in cell ? [cell.trial,cell.result,'question',cell.question] : [cell.trial, cell.result, cell.criterion]);
       if (changes.get(k)?.value === cell.value) changes.delete(k);
     }
     note('Manual accuracy saved to the Lab.');
@@ -711,15 +819,15 @@ function preparePrint() {
   const area = $('printArea');
   area.replaceChildren();
   for (const s of $('printScope').value === 'all' ? Object.keys(data.steps) : [step])
-    for (const [i, g] of cohorts(s).entries()) {
+    for (const g of (s === step && group ? [group] : (cohorts(s).length ? [''] : []))) {
       const ts = runs(s, g),
         part = el('section', null, 'printStep');
       part.append(
-        el('small', data.title + ' · Input set ' + (i + 1) + ' · ' + g.slice(0, 6)),
+        el('small', data.title + (g ? ' · Input set ' + (cohorts(s).indexOf(g)+1) : ' · All input sets')),
         el('h1', data.steps[s]),
         el(
           'p',
-          'Mean INR per unit vs mean seconds per unit. Accuracy is calculated from fully reviewed units.',
+          'Mean INR and seconds for units with both measurements. ' + (s === 'transcribe' ? 'Accuracy uses scored questions out of five.' : 'Accuracy uses fully reviewed units.'),
         ),
       );
       const comp = el('div', null, 'compare'),
@@ -734,7 +842,7 @@ function preparePrint() {
         r.append(
           el('small', data.title + ' · ' + data.steps[s] + ' · ' + timeLabel(t) + ' · ' + t.id.slice(0, 8)),
           el('h2', t.name + ' · ' + pct(sc) + ' accuracy'),
-          el('p', sc.n + '/' + sc.total + ' fully reviewed'),
+          el('p', reviewCoverage(t,sc)),
         );
         const d = el('div', null, 'duo');
         d.append(bars(t, 'cost'), bars(t, 'time'));
@@ -764,7 +872,12 @@ window.addEventListener('beforeunload', (e) => {
 });
 guard(async () => {
   data = payload.data || (await request(endpoint));
-  for (const c of payload.edits || []) changes.set(JSON.stringify([c.trial, c.result, c.criterion]), c);
+  for (const c of payload.edits || []) {
+    if ('question' in c) {
+      const ids=addedQuestions.get(c.result) || new Set(); ids.add(c.question); addedQuestions.set(c.result,ids);
+      changes.set(JSON.stringify([c.trial,c.result,'question',c.question]), c);
+    } else changes.set(JSON.stringify([c.trial,c.result,c.criterion]), c);
+  }
   start(payload.focus || query.get('run'));
   note(
     online

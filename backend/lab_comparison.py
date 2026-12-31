@@ -1,13 +1,15 @@
 """Cross-model batch reports and version-aware, manual review criteria."""
 
 from collections import defaultdict
+from colorsys import hls_to_rgb
 from hashlib import sha256
 from pathlib import Path
 import json
+import re
 
 from fastapi import Depends, HTTPException
 from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 from . import lab_engine as engine, rubric_metrics
 from .lab import NO_STORE
@@ -76,6 +78,41 @@ def signature(stage, ctx):
     return sha256(engine.encoded({k: ctx.get(k) for k in keys}).encode()).hexdigest()
 
 
+# Only match a question marker at the start of a line. Decimal numbers in an
+# answer are not reliable boundaries. The pinned key also covers omitted answers.
+QUESTION_NUMBER = r"\d+(?:[.](?:\d+|[ivxlcdm]+|[a-z])\b|\([a-z0-9]+\))*"
+QUESTION_LINE = re.compile(
+    rf"^\s*(?:[-*#>|]+\s*)*(?:(?:question|ques|q)\s*[:.]?\s*({QUESTION_NUMBER})(?=[\s.):\]|*–—-]|$)"
+    rf"|({QUESTION_NUMBER})(?=\.(?![a-z0-9])|[):\]|]|\s*[–—:-]|\*\*|\s*$|(?<=[a-z)])\s))[.):\]|*\s–—-]*(.*)$",
+    re.I,
+)
+
+
+def transcript_questions(output, key_json):
+    questions = {}
+
+    def question_id(label):
+        label = re.sub(
+            r"^(?:question|q)\s*[.:]?\s*(?=\d)", "", str(label).strip(), flags=re.I
+        )
+        return re.sub(r"\(([a-z0-9]+)\)", r".\1", label.casefold()).rstrip(".")
+
+    for item in json.loads(key_json or "{}").get("items", []):
+        q = question_id(item.get("question_id", ""))
+        if q:
+            questions[q] = ""
+    current = None
+    for line in (output or "").splitlines():
+        match = QUESTION_LINE.match(line)
+        if match:
+            current = question_id(match[1] or match[2])
+            questions.setdefault(current, "")
+            line = match[3]
+        if current:
+            questions[current] += line + "\n"
+    return {k: v.strip() for k, v in questions.items()}
+
+
 def comparison_data(c, batch):
     bid = batch["id"]
     units = defaultdict(dict)
@@ -86,13 +123,20 @@ def comparison_data(c, batch):
         (bid,),
     ):
         saved = json.loads(tr["review_json"] or "{}")
+        model = tr["model"]
+        color = MODEL_COLORS.get(model)
+        if color is None:
+            hue = int(sha256(model.encode()).hexdigest()[:6], 16) / 0x1000000
+            color = "#" + "".join(
+                f"{round(channel * 255):02x}" for channel in hls_to_rgb(hue, 0.38, 0.62)
+            )
         trials.append(
             {
                 "id": tr["id"],
                 "step": tr["stage"],
                 "model": tr["model"],
                 "name": engine.MODELS.get(tr["model"], tr["model"]),
-                "color": MODEL_COLORS.get(tr["model"], "#455979"),
+                "color": color,
                 "date": tr["created_at"],
                 "legacy": saved.get("ratings", {}),
                 "units": [],
@@ -101,10 +145,11 @@ def comparison_data(c, batch):
     lookup = {t["id"]: t for t in trials}
     for r in c.execute(
         """SELECT x.trial_id,x.attempt_id,m.position,l.id AS member_id,s.id AS submission_id,
-        p.identity_state,p.detected_roll,a.source_sha,a.input_json,a.usage_json,a.fx,a.elapsed,a.output_json,a.error,a.status
+        p.identity_state,p.detected_roll,k.key_json,a.source_sha,a.input_json,a.usage_json,a.fx,a.elapsed,a.output_json,a.error,a.status
         FROM lab_batch_trials t JOIN lab_batch_results x ON x.trial_id=t.id JOIN lab_attempts a ON a.id=x.attempt_id
         JOIN lab_batch_members m ON m.batch_id=t.batch_id AND m.run_id=x.run_id JOIN lab_runs l ON l.id=m.run_id
         JOIN submissions s ON s.id=l.submission_id LEFT JOIN school_copies p ON p.submission_id=s.id
+        LEFT JOIN parsed_keys k ON k.id=p.key_id AND t.stage='transcribe'
         WHERE t.batch_id=? ORDER BY m.position""",
         (bid,),
     ):
@@ -134,6 +179,9 @@ def comparison_data(c, batch):
                 else None,
                 "answers": {},
             }
+            if tr["step"] == "transcribe":
+                unit["questions"] = transcript_questions(unit["output"], r["key_json"])
+                unit["questionReviews"] = {}
             tr["units"].append(unit)
             units[tid][aid] = unit
         units[tid][aid]["copies"].append(f"C{r['position']:02d}")
@@ -145,6 +193,14 @@ def comparison_data(c, batch):
         units[r["trial_id"]][r["attempt_id"]]["answers"][r["criterion"]] = bool(
             r["answer"]
         )
+    for row in c.execute(
+        """SELECT v.* FROM lab_transcription_reviews v JOIN lab_batch_trials t ON t.id=v.trial_id
+                            WHERE t.batch_id=? ORDER BY v.question""",
+        (bid,),
+    ):
+        unit = units[row["trial_id"]][row["attempt_id"]]
+        unit["questions"].setdefault(row["question"], "")
+        unit["questionReviews"][row["question"]] = review_value(row)
     for tr in trials:
         inputs = [(u["copies"], u.pop("signature")) for u in tr["units"]]
         tr["group"] = sha256(engine.encoded(inputs).encode()).hexdigest()[:12]
@@ -187,8 +243,87 @@ class Rating(BaseModel):
     value: StrictBool | None
 
 
+class QuestionReview(BaseModel):
+    wrong_words: str = Field(max_length=4000)
+    remarks: str = Field(max_length=10000)
+    score: StrictInt | None = Field(ge=0, le=5)
+
+
+class QuestionEdit(BaseModel):
+    trial: str
+    result: str
+    question: str = Field(min_length=1, max_length=120)
+    previous: QuestionReview | None
+    value: QuestionReview | None
+
+
 class ReviewEdit(BaseModel):
     changes: list[Rating] = Field(max_length=20000)
+    questions: list[QuestionEdit] = Field(default_factory=list, max_length=20000)
+
+
+def review_value(row):
+    return {name: row[name] for name in ("wrong_words", "remarks", "score")}
+
+
+def apply_questions(c, bid, edits):
+    if not edits:
+        return
+    allowed = {
+        (r["trial_id"], r["attempt_id"])
+        for r in c.execute(
+            """SELECT x.trial_id,x.attempt_id FROM lab_batch_trials t JOIN lab_batch_results x ON x.trial_id=t.id
+        JOIN lab_attempts a ON a.id=x.attempt_id WHERE t.batch_id=? AND t.stage='transcribe'
+        AND a.status NOT IN ('queued','running')""",
+            (bid,),
+        )
+    }
+    existing = {
+        (r["trial_id"], r["attempt_id"], r["question"]): review_value(r)
+        for r in c.execute(
+            """SELECT v.* FROM lab_transcription_reviews v JOIN lab_batch_trials t ON t.id=v.trial_id WHERE t.batch_id=?""",
+            (bid,),
+        )
+    }
+    seen = set()
+    for e in edits:
+        key = (e.trial, e.result, e.question)
+        if (
+            key[:2] not in allowed
+            or key in seen
+            or not e.question.strip()
+            or e.question != e.question.strip()
+        ):
+            raise HTTPException(
+                409, "This transcription result or question is unavailable."
+            )
+        seen.add(key)
+        value = e.value.model_dump() if e.value else None
+        if (
+            value
+            and value["score"] is None
+            and not (value["wrong_words"] or value["remarks"])
+        ):
+            value = None
+        actual = existing.get(key)
+        if actual == value:
+            continue
+        if actual != (e.previous.model_dump() if e.previous else None):
+            raise HTTPException(
+                409, "Another review changed this question. Reload before saving."
+            )
+        if value is None:
+            c.execute(
+                "DELETE FROM lab_transcription_reviews WHERE trial_id=? AND attempt_id=? AND question=?",
+                key,
+            )
+        else:
+            c.execute(
+                """INSERT INTO lab_transcription_reviews(trial_id,attempt_id,question,wrong_words,remarks,score)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(trial_id,attempt_id,question) DO UPDATE SET
+                wrong_words=excluded.wrong_words, remarks=excluded.remarks, score=excluded.score""",
+                (*key, value["wrong_words"], value["remarks"], value["score"]),
+            )
 
 
 def apply_ratings(c, bid, changes):
@@ -275,12 +410,15 @@ def install_comparison(app, database, admin, storage):
         with database.connect(write=True) as c:
             batch_row(c, bid, user, lock=True)
             apply_ratings(c, bid, body.changes)
-        return {"saved": len(body.changes)}
+            apply_questions(c, bid, body.questions)
+        return {"saved": len(body.changes) + len(body.questions)}
 
     @app.put("/lab/api/batches/{bid}/comparison/criteria/{stage}")
     def update(bid: str, stage: str, body: CriterionEdit, user=Depends(admin)):
-        if stage not in STEPS or stage == "identify":
-            raise HTTPException(422, "Identification uses the correct roll number.")
+        if stage not in ("rubric", "grade"):
+            raise HTTPException(
+                422, "Only rubric generation and grading use editable criteria."
+            )
         values = [s.strip() for s in body.labels]
         if any(not s or len(s) > 120 for s in values) or len(
             set(s.casefold() for s in values)

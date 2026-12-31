@@ -8,6 +8,107 @@ def scored(trial, labels):
     return len(complete), sum(all(u["answers"][k] for k in labels) for u in complete)
 
 
+def question_points(units):
+    scores = [
+        r["score"]
+        for u in units
+        for r in u["questionReviews"].values()
+        if r["score"] is not None
+    ]
+    return len(scores), sum(scores)
+
+
+def write_question_sheet(wb, units, head, edit):
+    sheet = wb.add_worksheet("Question reviews")
+    base = wb.add_worksheet("Question base")
+    base.hide()
+    headers = [
+        "Result ID",
+        "Copies",
+        "Question",
+        "Transcript excerpt",
+        "Wrongly transcribed words",
+        "Remarks",
+        "Score / 5",
+    ]
+    head(sheet, 0, headers, [34, 12, 18, 50, 34, 45, 12])
+    sheet.freeze_panes(1, 3)
+    base.write_row(0, 0, headers)
+    row = 1
+    for u in units:
+        for q, excerpt in u["questions"].items():
+            review = u["questionReviews"].get(q, {})
+            for ws in [sheet, base]:
+                for col, text in enumerate(
+                    [
+                        u["id"],
+                        ", ".join(u["copies"]),
+                        q,
+                        excerpt,
+                        review.get("wrong_words", ""),
+                        review.get("remarks", ""),
+                    ]
+                ):
+                    ws.write_string(row, col, text, edit if col in (4, 5) else None)
+                ws.write(row, 6, review.get("score"), edit)
+            row += 1
+    sheet.data_validation(
+        1,
+        6,
+        20000,
+        6,
+        {"validate": "integer", "criteria": "between", "minimum": 0, "maximum": 5},
+    )
+
+
+def workbook_question_edits(book, tid, expected):
+    from .lab_comparison import QuestionEdit, QuestionReview
+
+    if "Question reviews" not in book.sheetnames:
+        return []
+
+    def read(sheet):
+        if sheet.max_row > 20001:
+            raise ValueError("Use at most 20,000 question reviews.")
+        rows = {}
+        for aid, _, q, _, words, remarks, score in sheet.iter_rows(
+            min_row=2, max_col=7, values_only=True
+        ):
+            if all(v is None for v in [aid, q, words, remarks, score]):
+                continue
+            q = str(q).strip() if q is not None else ""
+            if aid not in expected or not q or (aid, q) in rows:
+                raise ValueError("Use a unique question ID for each result.")
+            rows[aid, q] = (
+                QuestionReview(
+                    wrong_words=str(words or ""),
+                    remarks=str(remarks or ""),
+                    score=score,
+                )
+                if (words or remarks or score is not None)
+                else None
+            )
+        return rows
+
+    before = read(book["Question base"])
+    after = read(book["Question reviews"])
+    if not before.keys() <= after.keys():
+        raise ValueError(
+            "Keep exported question rows. Clear their review cells to remove a score."
+        )
+    return [
+        QuestionEdit(
+            trial=tid,
+            result=aid,
+            question=q,
+            previous=before.get((aid, q)),
+            value=value,
+        )
+        for (aid, q), value in after.items()
+        if before.get((aid, q)) != value
+    ]
+
+
 def add_comparison(wb, data, trial_id):
     t = next(t for t in data["trials"] if t["id"] == trial_id)
     labels = data["criteria"][t["step"]]
@@ -51,58 +152,63 @@ def add_comparison(wb, data, trial_id):
         for i, w in enumerate(widths):
             sheet.set_column(i, i, w)
 
-    answers = wb.add_worksheet("Accuracy")
-    base = wb.add_worksheet("Accuracy base")
-    base.hide()
-    cols = ["Result ID", "Copies", *labels, "Fully reviewed", "Exactly correct"]
-    head(answers, 0, cols, [35, 23, *([27] * len(labels)), 18, 18])
-    answers.freeze_panes(1, 2)
-    base.write_row(0, 0, cols[: 2 + len(labels)])
-    last = 1 + len(labels)
-    for i, u in enumerate(units, 1):
-        values = [
-            {True: "Yes", False: "No", None: ""}[u["answers"].get(k)] for k in labels
-        ]
-        ids = [u["id"], ", ".join(u["copies"])]
-        base.write_row(i, 0, ids + values)
-        answers.write_row(i, 0, ids)
-        answers.write_row(i, 2, values, edit)
-        span = "C" + str(i + 1) + ":" + xl_rowcol_to_cell(i, last)
-        complete = all(v for v in values)
-        answers.write_formula(
-            i,
-            last + 1,
-            "=IF(COUNTIF("
-            + span
-            + ',"Yes")+COUNTIF('
-            + span
-            + ',"No")='
-            + str(len(labels))
-            + ",1,0)",
-            None,
-            int(complete),
+    by_question = t["step"] == "transcribe"
+    if by_question:
+        write_question_sheet(wb, units, head, edit)
+    else:
+        answers = wb.add_worksheet("Accuracy")
+        base = wb.add_worksheet("Accuracy base")
+        base.hide()
+        cols = ["Result ID", "Copies", *labels, "Fully reviewed", "Exactly correct"]
+        head(answers, 0, cols, [35, 23, *([27] * len(labels)), 18, 18])
+        answers.freeze_panes(1, 2)
+        base.write_row(0, 0, cols[: 2 + len(labels)])
+        last = 1 + len(labels)
+        for i, u in enumerate(units, 1):
+            values = [
+                {True: "Yes", False: "No", None: ""}[u["answers"].get(k)]
+                for k in labels
+            ]
+            ids = [u["id"], ", ".join(u["copies"])]
+            base.write_row(i, 0, ids + values)
+            answers.write_row(i, 0, ids)
+            answers.write_row(i, 2, values, edit)
+            span = "C" + str(i + 1) + ":" + xl_rowcol_to_cell(i, last)
+            complete = all(v for v in values)
+            answers.write_formula(
+                i,
+                last + 1,
+                "=IF(COUNTIF("
+                + span
+                + ',"Yes")+COUNTIF('
+                + span
+                + ',"No")='
+                + str(len(labels))
+                + ",1,0)",
+                None,
+                int(complete),
+            )
+            answers.write_formula(
+                i,
+                last + 2,
+                "=IF(COUNTIF(" + span + ',"Yes")=' + str(len(labels)) + ",1,0)",
+                None,
+                int(all(v == "Yes" for v in values)),
+            )
+        answers.data_validation(
+            1,
+            2,
+            len(units),
+            last,
+            {"validate": "list", "source": ["Yes", "No"], "ignore_blank": True},
         )
-        answers.write_formula(
-            i,
-            last + 2,
-            "=IF(COUNTIF(" + span + ',"Yes")=' + str(len(labels)) + ",1,0)",
-            None,
-            int(all(v == "Yes" for v in values)),
-        )
-    answers.data_validation(
-        1,
-        2,
-        len(units),
-        last,
-        {"validate": "list", "source": ["Yes", "No"], "ignore_blank": True},
-    )
     comp = wb.add_worksheet("Model comparison")
     comp.activate()
     comp.merge_range("A1:I1", data["title"] + " · " + data["steps"][t["step"]], fmt)
     comp.set_row(0, 27)
     comp.merge_range(
         "A2:I2",
-        "Same inputs · latest completed run of each model, plus the exported run. Edit this run on Accuracy.",
+        "All input sets · latest completed run per model, or latest available. The exported run is selected for its model.",
     )
     cols = [
         "Model",
@@ -115,62 +221,116 @@ def add_comparison(wb, data, trial_id):
         "Mean seconds",
         "Coverage",
     ]
-    head(comp, 3, cols, [24, 35, 10, 12, 10, 17, 18, 17, 16])
-    peers = {}
+    if by_question:
+        cols[3:5] = ["Questions scored", "Points earned"]
+    cols += ["Input set", "Paired units"]
+    head(comp, 3, cols, [24, 35, 10, 18, 15, 17, 18, 17, 16, 18, 22])
+    model_runs = {}
     for v in data["trials"]:
-        if (v["step"], v["group"]) != (t["step"], t["group"]):
-            continue
-        if v["model"] not in peers or all(
-            u["status"] not in ("running", "queued") for u in v["units"]
-        ):
-            peers[v["model"]] = v
+        if v["step"] == t["step"]:
+            model_runs.setdefault(v["model"], []).append(v)
+    peers = {}
+    for model, history in model_runs.items():
+        finished = [
+            v
+            for v in history
+            if v["units"]
+            and all(u["status"] not in ("running", "queued") for u in v["units"])
+        ]
+        peers[model] = (finished or history)[-1]
     peers[t["model"]] = t
     scatter = wb.add_chart({"type": "scatter", "subtype": "straight_with_markers"})
-    series = 0
+    markers = []
     for i, v in enumerate(peers.values(), 4):
         us = v["units"]
         n, yes = scored(v, labels)
         size = len(us)
         excel = i + 1
         comp.write_row(i, 0, [v["name"], v["id"], size, n, yes])
-        if v["id"] == t["id"]:
-            for idx, column, cached in [(3, last + 1, n), (4, last + 2, yes)]:
-                col = xl_col_to_name(column)
-                comp.write_formula(
-                    i, idx, f"=SUM(Accuracy!{col}2:{col}{size + 1})", None, cached
-                )
-        comp.write_formula(
-            i, 5, f'=IF(D{excel}=0,"",E{excel}/D{excel})', pct, yes / n if n else ""
-        )
-        complete = all(u["status"] not in ("queued", "running") for u in us)
-        for j, k, f in [(6, "cost", money), (7, "time", sec)]:
-            vals = [u[k] for u in us if u[k] is not None]
-            if len(vals) == size and vals:
-                comp.write_number(i, j, sum(vals) / size, f)
-            else:
-                complete = False
-        comp.write_formula(i, 8, f"=D{excel}/C{excel}", pct, n / size if size else 0)
-        if complete:
-            scatter.add_series(
-                {
-                    "name": v["name"],
-                    "categories": ["Model comparison", i, 6, i, 6],
-                    "values": ["Model comparison", i, 7, i, 7],
-                    "line": {"none": True},
-                    "marker": {
-                        "type": "circle",
-                        "size": 8,
-                        "border": {"color": v["color"]},
-                        "fill": {"color": v["color"]},
-                    },
-                }
+        if by_question:
+            n, yes = question_points(us)
+            comp.write_row(i, 3, [n, yes])
+            if v["id"] == t["id"]:
+                comp.write_formula(i, 3, "=COUNT('Question reviews'!G:G)", None, n)
+                comp.write_formula(i, 4, "=SUM('Question reviews'!G:G)", None, yes)
+            total = sum(len(u["questions"]) for u in us)
+            comp.write_formula(
+                i,
+                5,
+                f'=IFERROR(E{excel}/(5*D{excel}),"")',
+                pct,
+                yes / (5 * n) if n else "",
             )
-            series += 1
+            divisor = (
+                "COUNTA('Question reviews'!C:C)-1" if v["id"] == t["id"] else str(total)
+            )
+            comp.write_formula(
+                i,
+                8,
+                f"=IFERROR(D{excel}/({divisor}),0)",
+                pct,
+                n / total if total else 0,
+            )
+        else:
+            if v["id"] == t["id"]:
+                for idx, column, cached in [(3, last + 1, n), (4, last + 2, yes)]:
+                    col = xl_col_to_name(column)
+                    comp.write_formula(
+                        i, idx, f"=SUM(Accuracy!{col}2:{col}{size + 1})", None, cached
+                    )
+            comp.write_formula(
+                i, 5, f'=IFERROR(E{excel}/D{excel},"")', pct, yes / n if n else ""
+            )
+            comp.write_formula(
+                i, 8, f"=IFERROR(D{excel}/C{excel},0)", pct, n / size if size else 0
+            )
+        paired = [u for u in us if u["cost"] is not None and u["time"] is not None]
+        comp.write(i, 9, v["group"])
+        comp.write(i, 10, f"{len(paired)} / {size}")
+        if paired:
+            for j, k, f in [(6, "cost", money), (7, "time", sec)]:
+                comp.write_number(i, j, sum(u[k] for u in paired) / len(paired), f)
+            location = tuple(
+                sum(u[k] for u in paired) / len(paired) for k in ("cost", "time")
+            )
+            markers.append(
+                (
+                    location,
+                    {
+                        "name": v["name"],
+                        "categories": ["Model comparison", i, 6, i, 6],
+                        "values": ["Model comparison", i, 7, i, 7],
+                        "line": {"none": True},
+                        "marker": {
+                            "type": "circle",
+                            "size": 8,
+                            "border": {"color": v["color"]},
+                            "fill": {"color": v["color"]},
+                        },
+                    },
+                )
+            )
+    # The smallest marker is drawn last so Excel also shows coincident models.
+    sizes = {}
+    for location, series in reversed(markers):
+        size = sizes.get(location, 5) + 3
+        series["marker"]["size"] = min(size, 72)
+        sizes[location] = size
+    for _, series in markers:
+        scatter.add_series(series)
     per_copy = wb.add_worksheet("By worksheet")
     per_copy.freeze_panes(2, 1)
     per_copy.hide_gridlines(2)
     per_copy.set_column(0, 0, 20)
     per_copy.write(1, 0, "Key" if t["step"] == "rubric" else "Worksheet", fmt)
+    copies = list(
+        dict.fromkeys(
+            ", ".join(u["copies"]) for peer in peers.values() for u in peer["units"]
+        )
+    )
+    positions = {copy: i for i, copy in enumerate(copies, 2)}
+    for copy, pos in positions.items():
+        per_copy.write(pos, 0, copy)
     for j, peer in enumerate(peers.values()):
         first = 1 + 3 * j
         per_copy.merge_range(
@@ -183,19 +343,35 @@ def add_comparison(wb, data, trial_id):
                 {"bold": True, "bg_color": peer["color"], "font_color": "white"}
             ),
         )
-        per_copy.write_row(1, first, ["INR", "Seconds", "All criteria correct"], fmt)
+        per_copy.write_row(
+            1,
+            first,
+            [
+                "INR",
+                "Seconds",
+                "Mean score / 5" if by_question else "All criteria correct",
+            ],
+            fmt,
+        )
         per_copy.set_column(first, first + 2, 18)
-        for i, u in enumerate(peer["units"], 2):
-            if j == 0:
-                per_copy.write(
-                    i,
-                    0,
-                    "Key " + str(i - 1)
-                    if t["step"] == "rubric"
-                    else ", ".join(u["copies"]),
-                )
+        for unit_index, u in enumerate(peer["units"], 1):
+            i = positions[", ".join(u["copies"])]
             per_copy.write(i, first, u["cost"], money)
             per_copy.write(i, first + 1, u["time"], sec)
+            if by_question:
+                count, points = question_points([u])
+                avg = points / count if count else ""
+                if peer["id"] == t["id"]:
+                    per_copy.write_formula(
+                        i,
+                        first + 2,
+                        f"""=IFERROR(AVERAGEIF('Question reviews'!A:A,"{u["id"]}",'Question reviews'!G:G),"")""",
+                        None,
+                        avg,
+                    )
+                else:
+                    per_copy.write(i, first + 2, avg)
+                continue
             ready = all(k in u["answers"] for k in labels)
             result = (
                 ("Yes" if all(u["answers"][k] for k in labels) else "No")
@@ -203,8 +379,8 @@ def add_comparison(wb, data, trial_id):
                 else "Unreviewed"
             )
             if peer["id"] == t["id"]:
-                resolved = xl_rowcol_to_cell(i - 1, last + 1)
-                correct = xl_rowcol_to_cell(i - 1, last + 2)
+                resolved = xl_rowcol_to_cell(unit_index, last + 1)
+                correct = xl_rowcol_to_cell(unit_index, last + 2)
                 per_copy.write_formula(
                     i,
                     first + 2,
@@ -215,53 +391,72 @@ def add_comparison(wb, data, trial_id):
             else:
                 per_copy.write(i, first + 2, result)
     summary = wb.get_worksheet_by_name("Run")
-    scoring_range = "Accuracy!C2:" + xl_rowcol_to_cell(len(units), last)
-    has_matrix = f'COUNTIF({scoring_range},"Yes")+COUNTIF({scoring_range},"No")>0'
-    stage_n, stage_yes = scored(t, labels)
-    any_answers = any(any(k in u["answers"] for k in labels) for u in units)
-    legacy = [v[0] for v in t["legacy"].values() if v[0]]
-    for row, idx, label_count, legacy_count in [
-        (10, last + 1, stage_n, len(legacy)),
-        (11, last + 2, stage_yes, legacy.count("Correct")),
-    ]:
-        ltr = xl_col_to_name(idx)
-        verdicts = (
-            ["Correct", "Minor error", "Major error", "Unusable"]
-            if row == 10
-            else ["Correct"]
+    if by_question:
+        n, points = question_points(units)
+        summary.write("A11", "Questions scored")
+        summary.write_formula("B11", "=COUNT('Question reviews'!G:G)", None, n)
+        summary.write("A12", "Points earned")
+        summary.write_formula("B12", "=SUM('Question reviews'!G:G)", None, points)
+        summary.write("A13", "Transcription accuracy")
+        summary.write_formula(
+            "B13", '=IFERROR(B12/(5*B11),"")', pct, points / (5 * n) if n else ""
         )
-        old = "+".join(
-            f'COUNTIF(Reviews!C2:C{len(units) + 1},"{label}")' for label in verdicts
+        summary.write("A15", "Mean question score / 5")
+        summary.write_formula(
+            "B15", '=IFERROR(B12/B11,"")', None, points / n if n else ""
+        )
+        summary.write("A18", "Accuracy basis")
+        summary.write("B18", "Scored transcription questions")
+    else:
+        scoring_range = "Accuracy!C2:" + xl_rowcol_to_cell(len(units), last)
+        has_matrix = f'COUNTIF({scoring_range},"Yes")+COUNTIF({scoring_range},"No")>0'
+        stage_n, stage_yes = scored(t, labels)
+        any_answers = any(any(k in u["answers"] for k in labels) for u in units)
+        legacy = [v[0] for v in t["legacy"].values() if v[0]]
+        for row, idx, label_count, legacy_count in [
+            (10, last + 1, stage_n, len(legacy)),
+            (11, last + 2, stage_yes, legacy.count("Correct")),
+        ]:
+            ltr = xl_col_to_name(idx)
+            verdicts = (
+                ["Correct", "Minor error", "Major error", "Unusable"]
+                if row == 10
+                else ["Correct"]
+            )
+            old = "+".join(
+                f'COUNTIF(Reviews!C2:C{len(units) + 1},"{label}")' for label in verdicts
+            )
+            summary.write_formula(
+                row,
+                1,
+                f"=IF({has_matrix},SUM(Accuracy!{ltr}2:{ltr}{len(units) + 1}),{old})",
+                None,
+                label_count if any_answers else legacy_count,
+            )
+        checked, yes = (
+            (stage_n, stage_yes)
+            if any_answers
+            else (len(legacy), legacy.count("Correct"))
         )
         summary.write_formula(
-            row,
-            1,
-            f"=IF({has_matrix},SUM(Accuracy!{ltr}2:{ltr}{len(units) + 1}),{old})",
-            None,
-            label_count if any_answers else legacy_count,
+            "B13", '=IF(B11>0,B12/B11,"")', pct, yes / checked if checked else ""
         )
-    checked, yes = (
-        (stage_n, stage_yes) if any_answers else (len(legacy), legacy.count("Correct"))
-    )
-    summary.write_formula(
-        "B13", '=IF(B11>0,B12/B11,"")', pct, yes / checked if checked else ""
-    )
-    prices = [u["cost"] for u in units if u["cost"] is not None]
-    summary.write_formula(
-        "B15",
-        '=IF(AND(B11=B9,B12>0,ISNUMBER(B14)),B14/B12,"")',
-        money,
-        sum(prices) / yes if checked == len(units) == len(prices) and yes else "",
-    )
-    summary.write("A18", "Accuracy basis")
-    summary.write_formula(
-        "B18",
-        f'=IF({has_matrix},"Step criteria","Overall verdicts")',
-        None,
-        "Step criteria" if any_answers else "Overall verdicts",
-    )
+        prices = [u["cost"] for u in units if u["cost"] is not None]
+        summary.write_formula(
+            "B15",
+            '=IF(AND(B11=B9,B12>0,ISNUMBER(B14)),B14/B12,"")',
+            money,
+            sum(prices) / yes if checked == len(units) == len(prices) and yes else "",
+        )
+        summary.write("A18", "Accuracy basis")
+        summary.write_formula(
+            "B18",
+            f'=IF({has_matrix},"Step criteria","Overall verdicts")',
+            None,
+            "Step criteria" if any_answers else "Overall verdicts",
+        )
     chartrow = 5 + len(peers)
-    if series:
+    if markers:
         scatter.set_title({"name": "Mean cost vs mean time"})
         scatter.set_x_axis({"name": "Mean cost (INR)", "min": 0})
         scatter.set_y_axis({"name": "Mean time (seconds)", "min": 0})

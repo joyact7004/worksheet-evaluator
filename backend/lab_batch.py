@@ -110,7 +110,7 @@ def carry(c, batch, member, stage, ref, catalog):
 
 
 def install_batch(app,database,storage,admin,worker):
-    from .lab_comparison import install_comparison, comparison_data, apply_ratings, criteria
+    from .lab_comparison import install_comparison, comparison_data, apply_ratings, apply_questions, criteria
     install_comparison(app,database,admin,storage)
     prefix="/lab/api/batches"
 
@@ -175,7 +175,11 @@ def install_batch(app,database,storage,admin,worker):
                        WHERE t.batch_id=?""",(bid,)):
                 if mark["criterion"] in active_labels[mark["stage"]]:
                     manual.setdefault(mark["trial_id"],{}).setdefault(mark["attempt_id"],[]).append(mark["answer"])
+            question_scores={r["trial_id"]:dict(r) for r in c.execute("""
+                SELECT v.trial_id,COUNT(v.score) AS scored,SUM(v.score) AS points FROM lab_transcription_reviews v
+                JOIN lab_batch_trials t ON t.id=v.trial_id WHERE t.batch_id=? GROUP BY v.trial_id""",(bid,))}
             for t in trials:
+                t["question_scores"]=question_scores.get(t["id"])
                 marks=manual.get(t["id"],{})
                 full=[answers for answers in marks.values() if len(answers)==len(active_labels[t["stage"]])]
                 t["manual_accuracy"]={"reviewed":len(full),"correct":sum(all(a) for a in full)} if marks else None
@@ -270,7 +274,7 @@ def install_batch(app,database,storage,admin,worker):
             data.extend(chunk)
             if len(data)>10_000_000:raise HTTPException(413,"Upload the scored Excel workbook, up to 10 MB.")
         try:
-            version,review,edits=await run_in_threadpool(read_scores,bytes(data),tid,expected)
+            version,review,edits,questions=await run_in_threadpool(read_scores,bytes(data),tid,expected)
         except ValueError as exc:
             raise HTTPException(422,str(exc)[:170]) from exc
         except Exception as exc:
@@ -280,6 +284,7 @@ def install_batch(app,database,storage,admin,worker):
             batch_row(c,bid,user,lock=True)
             old=c.execute("SELECT * FROM lab_batch_reviews WHERE trial_id=?",(tid,)).fetchone()
             apply_ratings(c,bid,edits)
+            apply_questions(c,bid,questions)
             if old and old["review_json"]==value:return {"saved":True}
             if version!=(old["version"] if old else ""):
                 raise HTTPException(409,"Newer scores exist. Download the latest workbook before editing.")

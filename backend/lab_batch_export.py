@@ -65,8 +65,8 @@ def read_scores(data,tid,expected):
             if row[0] not in expected or row[3] not in ["","Minor","Major","Critical"]:
                 raise ValueError("Check the result IDs and severities in Error log.")
             errors.append(row)
-        from .lab_comparison_excel import workbook_edits
-        return version,{"ratings":ratings,"errors":errors},workbook_edits(book,tid,expected)
+        from .lab_comparison_excel import workbook_edits, workbook_question_edits
+        return version,{"ratings":ratings,"errors":errors},workbook_edits(book,tid,expected),workbook_question_edits(book,tid,expected)
     finally:
         book.close()
 

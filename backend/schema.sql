@@ -307,3 +307,9 @@ CREATE TABLE IF NOT EXISTS lab_accuracy_answers (
     criterion TEXT NOT NULL, answer INTEGER NOT NULL CHECK(answer IN (0,1)),
     PRIMARY KEY(trial_id,attempt_id,criterion)
 );
+CREATE TABLE IF NOT EXISTS lab_transcription_reviews (
+    trial_id TEXT NOT NULL REFERENCES lab_batch_trials(id), attempt_id TEXT NOT NULL REFERENCES lab_attempts(id),
+    question TEXT NOT NULL, wrong_words TEXT NOT NULL, remarks TEXT NOT NULL,
+    score INTEGER CHECK(score BETWEEN 0 AND 5),
+    PRIMARY KEY(trial_id,attempt_id,question)
+);

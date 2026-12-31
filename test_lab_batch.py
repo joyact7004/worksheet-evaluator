@@ -130,6 +130,58 @@ class BatchLabTests(unittest.TestCase):
             self.assertEqual(self.state()["revision"],0)
             provider.assert_not_called()
 
+    def test_transcription_question_scores_and_mixed_input_export(self):
+        self.create(2)
+        first,second=list(MODELS)[:2]
+        def response(model,prompt,*args,**kwargs):
+            raw=json.dumps({"roll":"007","status":"readable"}) if "roll number" in prompt else "Q1. Blue\n2.ii — Light\n0.25 litres"
+            return {"choices":[{"message":{"content":raw}}],"usage":{"cost":0}}
+        with patch("backend.lab_engine.call_openrouter",side_effect=response):
+            identity=self.start("identify",first); self.drain()
+            self.carry("identify",{r["member_id"]:r["id"] for r in self.req("GET",identity)["results"]})
+            trial=self.start("transcribe",first); self.drain()
+            peer=self.start("transcribe",second); self.drain()
+        tid=trial.rsplit("/",1)[1]
+        a,b=[r["id"] for r in self.req("GET",trial)["results"]]
+        other=self.req("GET",peer)["results"]
+        with self.fx.fixture.db.connect(write=True) as c:
+            c.execute("UPDATE lab_attempts SET usage_json=NULL WHERE id=?", (other[0]["id"],))
+            ctx=json.loads(c.execute("SELECT input_json FROM lab_attempts WHERE id=?", (other[1]["id"],)).fetchone()["input_json"])
+            ctx["prompt_hash"]="earlier prompt"
+            c.execute("UPDATE lab_attempts SET input_json=? WHERE id=?", (json.dumps(ctx),other[1]["id"]))
+        base=self.url+"/comparison"
+        def result():
+            return next(t for t in self.req("GET",base)["trials"] if t["id"]==tid)["units"][0]
+        self.assertEqual(result()["questions"]["2.ii"], "Light\n0.25 litres")
+        score={"score":0,"wrong_words":"blew","remarks":"Student wrote blue."}
+        edit={"trial":tid,"result":a,"question":"1","previous":None,"value":score}
+        save=lambda edits,expected=None:self.req("PUT",base+"/ratings",{"changes":[],"questions":edits},expected)
+        save([edit]);save([edit])
+        save([{**edit,"value":{**score,"score":6}}],422)
+        save([{**edit,"trial":identity.rsplit("/",1)[1]}],409)
+        save([{**edit,"result":b},{**edit,"value":{**score,"score":2}}],409)
+        self.assertEqual(result()["questionReviews"]["1"],score)
+        with self.archive(trial) as archive:
+            wb=load_workbook(BytesIO(archive.read("scorecard.xlsx")))
+            summary=load_workbook(BytesIO(archive.read("scorecard.xlsx")),data_only=True)
+        self.assertEqual(summary["Run"]["B13"].value,0)
+        self.assertEqual(len(wb["Model comparison"]._charts[0].series),2)
+        self.assertIn("1 / 2",[summary["Model comparison"].cell(i,11).value for i in (5,6)])
+        sheet=wb["Question reviews"]
+        row=next(c.row for c in sheet["A"] if c.value==a and sheet.cell(c.row,3).value=="1")
+        sheet.cell(row,7,4)
+        sheet.append([a,"C01","extra",None,None,"Missing from transcript",0])
+        dest=BytesIO();wb.save(dest)
+        self.assertEqual(self.fx.client.post(trial+"/scores",headers=self.fx.admin,content=dest.getvalue()).status_code,200)
+        reviews=result()["questionReviews"]
+        self.assertEqual(reviews["1"]["score"],4);self.assertEqual(reviews["extra"]["score"],0)
+        with self.archive(trial) as archive:
+            summary=load_workbook(BytesIO(archive.read("scorecard.xlsx")),data_only=True)
+            self.assertAlmostEqual(summary["Run"]["B13"].value,.4)
+        self.assertEqual(next(t for t in self.state()["trials"] if t["id"]==tid)["question_scores"]["scored"],2)
+        save([{**edit,"previous":reviews["1"],"value":None}])
+        self.assertNotIn("1",result()["questionReviews"])
+
     def test_manual_matrix_roundtrips_and_rejects_conflicts(self):
         self.create(2)
         base=self.url+"/comparison"
@@ -139,9 +191,10 @@ class BatchLabTests(unittest.TestCase):
         initial=self.req("GET",base)
         self.assertEqual(initial["trials"],[])
         self.assertEqual(initial["criteria"]["identify"],["Correct roll number"])
-        original=initial["criteria"]["transcribe"]
-        self.req("PUT",base+"/criteria/transcribe",{"previous":original,"labels":["Characters correct"]})
-        self.req("PUT",base+"/criteria/transcribe",{"previous":original,"labels":["Other measure"]},409)
+        original=initial["criteria"]["rubric"]
+        self.req("PUT",base+"/criteria/rubric",{"previous":original,"labels":["Expected answers correct"]})
+        self.req("PUT",base+"/criteria/rubric",{"previous":original,"labels":["Other measure"]},409)
+        self.req("PUT",base+"/criteria/transcribe",{"previous":initial["criteria"]["transcribe"],"labels":["Other"]},422)
         self.req("PUT",base+"/criteria/identify",{"previous":["Correct roll number"],"labels":["Other"]},422)
         raw={"choices":[{"message":{"content":json.dumps({"roll":"007","status":"readable"})}}],"usage":{"cost":0}}
         with patch("backend.lab_engine.call_openrouter",return_value=raw):
