@@ -4,10 +4,11 @@ import argparse
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
 from batch_telemetry import BatchTelemetry, TRACE_FILE, track
@@ -86,20 +87,32 @@ def fresh_rubrics(directory, model, timeout):
     groups = defaultdict(list)
     for row in completed_copies(directory):
         groups[row["key_hash"]].append(row)
+    manifest = {r["submission_id"]: r for r in read_json(directory / "api-manifest.json")["submissions"]}
+    pdfs = {}
+    for digest, copies in groups.items():
+        pdf = directory / "test-keys" / (digest + ".pdf")
+        if not pdf.is_file():
+            pdf = Path(manifest[copies[0]["submission_id"]]["key_pdf"])
+            if not pdf.is_absolute():
+                pdf = directory / pdf
+        if not pdf.is_file() or sha256(pdf.read_bytes()).hexdigest() != digest:
+            raise ValueError("The saved answer-key PDF is missing or differs from the evaluated version.")
+        pdfs[digest] = pdf
     job = directory / "rubric-benchmarks" / uuid4().hex
     job.mkdir(parents=True)
     trace = BatchTelemetry(job / TRACE_FILE)
     trace.prepare(model)
     entries = []
-    for digest, copies in groups.items():
-        dest = job / digest
+    for index, (digest, copies) in enumerate(groups.items(), 1):
+        dest = job / f"key-{index:02d}"
         dest.mkdir()
         # Isolate the parser cache as well as output, even when a teacher published this key.
-        actual, pages = prepare_key(Path(copies[0]["key_path"]), dest / "render")
-        if actual != digest:
-            raise ValueError("The saved PDF differs from the evaluated key.")
-        with track(trace, "key", worksheet_id=digest) as step:
-            rubric = prepare_normalized_key(pages, dest, timeout, model=model, step=step)
+        with TemporaryDirectory(prefix="alc-key-") as cache:
+            actual, pages = prepare_key(pdfs[digest], Path(cache))
+            if actual != digest:
+                raise ValueError("The saved PDF differs from the evaluated key.")
+            with track(trace, "key", worksheet_id=digest) as step:
+                rubric = prepare_normalized_key(pages, dest, timeout, model=model, step=step)
         _, steps = trace.snapshot()
         calls = [s for s in steps if s["worksheet_id"] == digest]
         entries.append({"copies": [r["submission_id"] for r in copies], "source_sha": digest,
