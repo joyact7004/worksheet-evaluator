@@ -530,18 +530,11 @@ function gradeEditor(u, tag, print, first) {
     const input=el('input');input.type='number';input.min='0';input.max=q.max_marks;input.step='any';
     input.placeholder='—';input.value=teacher ?? '';input.disabled=saving;
     input.setAttribute('aria-label',tag+' · Question '+q.question_id+' · Teacher mark out of '+q.max_marks);
-    input.oninput=()=>{
-      if (online && input.validity.valid && (input.value === '' ? null : input.valueAsNumber) !== teacherMark(u.member,q))
-        $('save').disabled=false;
-    };
-    input.onchange=()=>{
-      if (!input.validity.valid) {
-        input.value=teacherMark(u.member,q) ?? '';
-        $('save').disabled=!changes.size || saving;
-        note('Enter a teacher mark between 0 and '+q.max_marks+'.'); return;
-      }
+    let original=teacher;
+    input.onfocus=()=>{original=teacherMark(u.member,q);};
+    function updateMark(value) {
+      if (value===teacherMark(u.member,q)) return;
       const key=teacherKey(u.member,q.question_id,q.max_marks), previous=savedTeacherMarks.get(key) ?? null;
-      const value=input.value==='' ? null : input.valueAsNumber;
       if (value===previous) changes.delete(key);
       else changes.set(key,{member:u.member,question:q.question_id,maximum:q.max_marks,previous,value});
       showDifference(value);
@@ -549,6 +542,13 @@ function gradeEditor(u, tag, print, first) {
       $('refresh').disabled=changes.size>0 || saving;
       refreshCharts(runs(step,group));
       note(online ? 'Teacher mark updated across graders. Save accuracy to Lab to keep it.' : 'Download reviewed HTML to keep your teacher marks.');
+    }
+    input.oninput=()=>{
+      updateMark(input.validity.valid ? (input.value==='' ? null : input.valueAsNumber) : original);
+      if (!input.validity.valid) note('Enter a teacher mark between 0 and '+q.max_marks+'.');
+    };
+    input.onchange=()=>{
+      if (!input.validity.valid) input.value=original ?? '';
     };
     cell.append(input);
   }
