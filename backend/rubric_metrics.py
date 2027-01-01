@@ -61,6 +61,13 @@ def event_inr(event):
     return cost * event["fx"] if isinstance(cost, (int,float)) and math.isfinite(cost) else None
 
 
+def benchmark_inr(event):
+    if event.get("provider") == "Desktop Codex":
+        estimate = (event.get("usage") or {}).get("estimated_usd")
+        return None if estimate is None else estimate * event["fx"]
+    return event_inr(event)
+
+
 def inr_text(amount):
     if amount is None:
         return "Unavailable"

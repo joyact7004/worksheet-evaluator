@@ -112,13 +112,14 @@ def rubric_value(conn, run, source, ref):
             raise HTTPException(409, "Choose a registered rubric for this PDF.")
         return json.loads(conn.execute("SELECT key_json FROM parsed_keys WHERE id=?", (rid,)).fetchone()["key_json"])
     r = conn.execute("""SELECT a.output_json FROM lab_attempts a JOIN lab_runs l ON l.id=a.run_id
-                        WHERE a.id=? AND l.center_id=? AND a.source_sha=? AND a.stage='rubric' AND a.status='done'""",
+                        WHERE a.id=? AND l.center_id=? AND a.source_sha=? AND a.stage='rubric' AND a.status='done'
+                        AND COALESCE(a.provider,'')<>'Desktop Codex'""",
                      (ref, run["center_id"], source["sha"])).fetchone()
     return json.loads(row_or_404(r)["output_json"])
 
 
 def selected_attempt(conn, run, stage, ref):
-    r = conn.execute("SELECT * FROM lab_attempts WHERE id=? AND run_id=? AND stage=? AND status='done'",
+    r = conn.execute("SELECT * FROM lab_attempts WHERE id=? AND run_id=? AND stage=? AND status='done' AND COALESCE(provider,'')<>'Desktop Codex'",
                      (ref, run["id"], stage)).fetchone()
     return row_or_404(r)
 
@@ -330,10 +331,10 @@ def install_lab(app, database, storage, admin, worker):
             if source:
                 variants = [dict(r) for r in conn.execute("""SELECT a.id,a.model,a.created_at FROM lab_attempts a
                     JOIN lab_runs l ON l.id=a.run_id WHERE l.center_id=? AND a.source_sha=?
-                    AND a.stage='rubric' AND a.status='done' ORDER BY a.created_at DESC""",
+                    AND a.stage='rubric' AND a.status='done' AND COALESCE(a.provider,'')<>'Desktop Codex' ORDER BY a.created_at DESC""",
                     (user["center_id"], source["sha"])).fetchall()]
             attempts = [public_attempt(r) for r in conn.execute(
-                "SELECT * FROM lab_attempts WHERE run_id=? ORDER BY created_at,id", (rid,)).fetchall()]
+                "SELECT * FROM lab_attempts WHERE run_id=? AND COALESCE(provider,'')<>'Desktop Codex' ORDER BY created_at,id", (rid,)).fetchall()]
             pinned=school.pinned_copy(conn,run["submission_id"])
             managed={**school.identity_result(pinned),"key_id":pinned["key_id"]} if pinned else None
             ref = sel.get("rubric","")

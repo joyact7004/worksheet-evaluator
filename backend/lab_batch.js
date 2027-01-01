@@ -5,6 +5,7 @@ const batchNames={identify:"Identification",transcribe:"Transcription",grade:"Gr
 const batchURL=()=>batchRoot+"/"+cohort.id;
 const copyTag=m=>"C"+String(m.position).padStart(2,"0");
 const modelLabel=id=>config.models[id]||id;
+const isDesktop=t=>t?.request_id?.startsWith("desktop:");
 function stopBatch(){clearTimeout(batchTimer);batchVersion++;cohort=trial=null;trialRequest=createRequest=null;}
 function renderPicker(){
   const box=$("batchCopies");
@@ -72,6 +73,7 @@ function renderTrial(){
   const required={identify:[],rubric:["source"],transcribe:["identify"],grade:["identify","source","transcribe","rubric"]}[step];
   const labels={identify:"Identification",source:"Answer key",transcribe:"Transcription",rubric:"Rubric"};
   const reasons=[];
+  if(isDesktop(trial))reasons.push("Imported desktop run. Select a web model to start another run.");
   for (const input of required) {
     const missing=members.filter(m=>!m.selection[input]);
     if (missing.length) reasons.push(labels[input]+" missing for "+missing.map(copyTag).join(", ")+".");
@@ -137,9 +139,23 @@ function renderChoices(preserve=false){
     if(s==="source"&&m.school){options(select,[[m.selection.source||"","Pinned school test key"]]);select.disabled=true;}
     label.append(select);return label;
   }));
-  $("batchFill").disabled=!trial||trial.stage!==s;
+  $("batchFill").disabled=!trial||trial.stage!==s||isDesktop(trial);
 }
 $("batchAll").onclick=()=>$("batchCopies").querySelectorAll("input").forEach(e=>e.checked=true);
+$("desktopImport").onclick=()=>$("desktopFile").click();
+$("desktopFile").onchange=safe(async()=>{
+  const file=$("desktopFile").files[0], url=batchURL();$("desktopFile").value="";
+  if(!file)return;
+  $("desktopImport").disabled=true;
+  try {
+    const ids=await api(url+"/desktop-import",{method:"POST",body:file,headers:{"Content-Type":"application/json"}});
+    const updated=await api(url);if(updated.id!==cohort?.id)return;
+    cohort=updated;
+    const step=ids[$("batchStage").value]?$("batchStage").value:Object.keys(ids)[0];
+    $("batchStage").value=step;await selectBatchStage();renderBatchHistory(ids[step]);await openTrial();
+    note("Desktop results available in model comparison: "+Object.keys(ids).map(s=>batchNames[s]).join(", ")+".");
+  }finally{$("desktopImport").disabled=false;}
+});
 $("batchNone").onclick=()=>$("batchCopies").querySelectorAll("input").forEach(e=>e.checked=false);
 $("batchNew").onclick=safe(async()=>{
   const ids=[...$("batchCopies").querySelectorAll("input:checked")].map(i=>i.value),title=$("batchName").value.trim();

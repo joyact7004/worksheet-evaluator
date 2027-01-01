@@ -418,6 +418,12 @@ def run_api_batch(client, batch_id, registry, job_dir, workers=2, timeout=240, *
         if item["state"] == "FAILED":
             record_evaluation_event("submission_failed", batch_id=batch_id, submission_id=item["submission_id"],
                                     detail=item.get("error"), failure_code=item.get("failure_code"))
+    if result["items"] and all(item["state"] == "EVALUATED" for item in result["items"]):
+        try:
+            from desktop_benchmark import export_completed
+            export_completed(job_dir)
+        except Exception as exc:
+            record_evaluation_event("lab_benchmark_export_failed", batch_id=batch_id, detail=exc)
     record_evaluation_event("batch_finished", batch_id=batch_id, status=result["batch"]["status"],
                             evaluated=sum(item["state"] == "EVALUATED" for item in result["items"]),
                             failed=sum(item["state"] == "FAILED" for item in result["items"]))

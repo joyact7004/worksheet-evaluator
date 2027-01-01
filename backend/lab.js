@@ -83,7 +83,10 @@ function show(title, body) {
 function currentSource() { return state.catalog.find(s => s.sha === state.selection.source); }
 const rupees = n => n == null ? "Unavailable" : "₹" + n.toLocaleString("en-IN",
   n!==0 && Math.abs(n)<0.0001 ? {maximumSignificantDigits:4} : {maximumFractionDigits:4});
-function metricCost(a) { return a.usage?.cost == null ? null : a.usage.cost * a.fx; }
+function metricCost(a) {
+  const usd = a.provider === "Desktop Codex" ? a.usage?.estimated_usd : a.usage?.cost;
+  return usd == null ? null : usd * a.fx;
+}
 function resultView(output) {
   const box = node("div");
   if(output.identity_state){

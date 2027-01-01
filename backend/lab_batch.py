@@ -79,7 +79,7 @@ def carry(c, batch, member, stage, ref, catalog):
         row=c.execute("""SELECT a.* FROM lab_batch_results x JOIN lab_batch_trials t ON t.id=x.trial_id
              JOIN lab_attempts a ON a.id=x.attempt_id WHERE t.batch_id=? AND x.run_id=? AND a.id=?
              AND a.stage=? AND a.status='done'""",(batch["id"],member["id"],ref,stage)).fetchone()
-        if not row:
+        if not row or row["provider"] == "Desktop Codex":
             raise HTTPException(409,"Choose a completed result for this copy and step.")
         value=json.loads(row["output_json"])
         if stage=="identify":
@@ -110,6 +110,8 @@ def carry(c, batch, member, stage, ref, catalog):
 
 
 def install_batch(app,database,storage,admin,worker):
+    from .lab_desktop import install_desktop_import
+    install_desktop_import(app,database,admin)
     from .lab_comparison import install_comparison, comparison_data, apply_ratings, apply_questions, criteria
     install_comparison(app,database,admin,storage)
     prefix="/lab/api/batches"
@@ -164,9 +166,9 @@ def install_batch(app,database,storage,admin,worker):
                 ON v.trial_id=t.id WHERE t.batch_id=? ORDER BY t.created_at DESC,t.id DESC""",(bid,))]
             options=[dict(r) for r in c.execute("""SELECT x.run_id,x.trial_id,a.id,a.stage,a.model,a.source_sha,a.status
                 FROM lab_batch_results x JOIN lab_batch_trials t ON t.id=x.trial_id JOIN lab_attempts a ON a.id=x.attempt_id
-                WHERE t.batch_id=? ORDER BY t.created_at DESC,t.id DESC""",(bid,))]
+                WHERE t.batch_id=? AND COALESCE(a.provider,'')<>'Desktop Codex' ORDER BY t.created_at DESC,t.id DESC""",(bid,))]
             metrics_by_trial={}
-            for v in c.execute("""SELECT DISTINCT x.trial_id,a.id,a.fx,a.usage_json,a.elapsed FROM lab_batch_results x
+            for v in c.execute("""SELECT DISTINCT x.trial_id,a.id,a.fx,a.usage_json,a.elapsed,a.provider FROM lab_batch_results x
                 JOIN lab_batch_trials t ON t.id=x.trial_id JOIN lab_attempts a ON a.id=x.attempt_id WHERE t.batch_id=?""",(bid,)):
                 metrics_by_trial.setdefault(v["trial_id"],[]).append(v)
             active_labels=criteria(c,bid)
@@ -187,7 +189,7 @@ def install_batch(app,database,storage,admin,worker):
                 t["ratings"]={aid:v[0] for aid,v in data["ratings"].items() if v[0]}
                 t["errors"]=len(data["errors"])
                 metrics=metrics_by_trial.get(t["id"],[])
-                costs=[rubric_metrics.event_inr({**v,"usage":json.loads(v["usage_json"] or "null")}) for v in metrics]
+                costs=[rubric_metrics.benchmark_inr({**v,"usage":json.loads(v["usage_json"] or "null")}) for v in metrics]
                 t["units"]=len(metrics)
                 t["cost"]=sum(costs) if all(v is not None for v in costs) else None
                 t["seconds"]=sum(v["elapsed"] for v in metrics) if all(v["elapsed"] is not None for v in metrics) else None

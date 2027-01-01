@@ -460,6 +460,7 @@ function table(t, print = false) {
     row.insertCell().textContent = tag;
     const col = row.insertCell();
     col.append(el('span', valueText(t, u)));
+    if (u.calls != null) col.append(el('p',[u.calls+' model calls', u.tokens==null?'Usage incomplete':u.tokens.toLocaleString('en-IN')+' tokens', money(u.cost)+' estimated', seconds(u.time)].join(' · '),'hint'));
     if (t.step === 'rubric') col.append(el('small', ' · ' + u.copies.join(', ')));
     if (t.step === 'identify' && u.recordedRoll != null)
       col.append(el('p', 'Roster record · ' + u.recordedRoll, 'hint'));
@@ -625,7 +626,24 @@ function revoke() {
   for (const u of urls) URL.revokeObjectURL(u);
   urls.clear();
 }
+function marksTable(trials) {
+  const rows = new Map(), table = el('table'), head = table.createTHead().insertRow();
+  for (const name of ['Copy', 'Question', ...trials.map(t => t.name)]) head.append(el('th', name));
+  for (const t of trials) for (const u of t.units) for (const q of u.output?.items || []) {
+    const copy = u.copies.join(', '), id = String(q.question_id), key = JSON.stringify([copy,id]);
+    if (!rows.has(key)) rows.set(key, {copy, id, marks:new Map()});
+    rows.get(key).marks.set(t.id, q.awarded_marks + ' / ' + q.max_marks);
+  }
+  const body = table.createTBody();
+  for (const {copy,id,marks} of [...rows.values()].sort((a,b) => a.copy.localeCompare(b.copy) || a.id.localeCompare(b.id, 'en', {numeric:true}))) {
+    const row = body.insertRow();
+    for (const v of [copy,id,...trials.map(t => marks.get(t.id) ?? '—')]) row.insertCell().textContent = v;
+  }
+  return table;
+}
 function refreshCharts(ts) {
+  $('marksPanel').hidden = step !== 'grade';
+  $('questionMarks').replaceChildren(...(step === 'grade' ? [marksTable(ts)] : []));
   $('matrix').replaceChildren(matrix(ts));
   $('scatter').replaceChildren(scatter(ts,current));
   $('accuracy').replaceChildren(accuracy(ts,current));
@@ -705,7 +723,7 @@ function render() {
     (groups.length > 1 ? 'Filter by input set for a like-for-like comparison. ' : '') +
     'Points average copies with both cost and time. Overlapping points use rings. Select a model in the legend to inspect its run.';
   $('runTitle').textContent = t ? t.name + ' · per-unit results' : 'No runs for this step';
-  $('runDate').textContent = t ? timeLabel(t) + ' · ' + t.id.slice(0, 8) : '';
+  $('runDate').textContent = t ? [timeLabel(t), t.id.slice(0, 8), t.costBasis].filter(Boolean).join(' · ') : '';
   $('runDownload').hidden = !online || !t;
   $('sourceFile').hidden = online || !payload.packaged || payload.focus !== current;
   $('bars').replaceChildren(...(t ? [bars(t, 'cost'), bars(t, 'time')] : []));
@@ -835,6 +853,7 @@ function preparePrint() {
       side.append(el('h3', 'Manual accuracy'), accuracy(ts, null, true));
       comp.append(scatter(ts, null, true), side);
       part.append(comp, el('h3', 'Accuracy by unit'), matrix(ts, true));
+      if (s === 'grade') part.append(el('h3','Marks by question'), marksTable(ts));
       area.append(part);
       for (const t of ts) {
         const r = el('article', null, 'printRun'),
@@ -842,7 +861,7 @@ function preparePrint() {
         r.append(
           el('small', data.title + ' · ' + data.steps[s] + ' · ' + timeLabel(t) + ' · ' + t.id.slice(0, 8)),
           el('h2', t.name + ' · ' + pct(sc) + ' accuracy'),
-          el('p', reviewCoverage(t,sc)),
+          el('p', [reviewCoverage(t,sc), t.costBasis].filter(Boolean).join(' · ')),
         );
         const d = el('div', null, 'duo');
         d.append(bars(t, 'cost'), bars(t, 'time'));

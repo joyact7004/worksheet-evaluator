@@ -133,6 +133,47 @@ class BatchLabTests(unittest.TestCase):
             self.assertEqual(self.state()["revision"],0)
             provider.assert_not_called()
 
+    def test_desktop_report_import_is_scoped_idempotent_and_exports_marks(self):
+        self.create(2)
+        state=self.state()
+        digest=state["members"][0]["selection"]["source"]
+        key=self.fx.fixture.key
+        metrics={"calls":2,"observed":2,"seconds":30,"input_tokens":300,"cached_tokens":40,
+                 "output_tokens":80,"estimated_usd":.01,"price_model":"reference","fx":92}
+        rows=[{"copies":[sid],"source_sha":digest,"metrics":metrics,"output":"Q1. "+str(i)}
+              for i,sid in enumerate(reversed(self.ids))]
+        grades=[{**r,"transcript":r["output"],"rubric":key,"output":AI} for r in rows]
+        pack={"version":1,"source":"desktop1","model":"gpt-6.2-astra","started":"2027-01-01T06:00:00Z",
+              "trials":{"transcribe":rows,"grade":grades}}
+        endpoint=self.url+"/desktop-import"
+        self.assertEqual(self.fx.client.post(endpoint,headers={"Authorization":"Bearer student"},json=pack).status_code,403)
+        ids=self.req("POST",endpoint,pack)
+        self.assertEqual(self.req("POST",endpoint,pack),ids)
+        self.assertEqual(self.state()["revision"],state["revision"])
+        self.assertFalse(self.state()["options"])
+        self.assertFalse(self.fx.fixture.worker.process_one())
+        data=self.req("GET",self.url+"/comparison")
+        tr=next(t for t in data["trials"] if t["step"]=="transcribe")
+        self.assertEqual([u["output"] for u in tr["units"]],["Q1. 1","Q1. 0"])
+        self.assertAlmostEqual(tr["units"][0]["cost"],.92)
+        self.assertEqual(tr["units"][0]["tokens"],380)
+        self.assertEqual(tr["units"][0]["calls"],2)
+        self.assertIn("reference",tr["costBasis"])
+        with self.archive(self.url+"/trials/"+ids["grade"]) as z:
+            wb=load_workbook(BytesIO(z.read("scorecard.xlsx")),data_only=True)
+            self.assertEqual(wb["Question marks"]["D2"].value,1)
+            self.assertEqual(wb["Reviews"]["L2"].value,None)
+            self.assertEqual(wb["Reviews"]["O2"].value,.01)
+        self.req("POST",endpoint,{**pack,"model":"different"},409)
+        bad={**pack,"source":"other","trials":{"transcribe":rows,"grade":[grades[0]]}}
+        self.req("POST",endpoint,bad,409)
+        self.assertEqual(len(self.state()["trials"]),2)
+        rubric={"copies":self.ids,"source_sha":digest,"metrics":metrics,"output":key}
+        self.req("POST",endpoint,{**pack,"source":"new-key-run","trials":{"rubric":[rubric]}})
+        shared=next(t for t in self.req("GET",self.url+"/comparison")["trials"] if t["step"]=="rubric")["units"]
+        self.assertEqual(len(shared),1)
+        self.assertEqual(shared[0]["copies"],["C01","C02"])
+
     def test_transcription_question_scores_and_mixed_input_export(self):
         self.create(2)
         first,second=list(MODELS)[:2]

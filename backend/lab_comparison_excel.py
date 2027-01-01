@@ -239,6 +239,17 @@ def add_comparison(wb, data, trial_id):
         ]
         peers[model] = (finished or history)[-1]
     peers[t["model"]] = t
+    if t["step"] == "grade":
+        marks = wb.add_worksheet("Question marks")
+        head(marks, 0, ["Copy", "Question", "Model", "Awarded", "Maximum", "Student answer", "Expected answer", "Reason", "Review reason"],
+             [12, 16, 36, 12, 12, 55, 55, 55, 40])
+        rows = [(u["copies"][0], item["question_id"], peer["name"], item["awarded_marks"], item["max_marks"],
+                 item["student_answer"], item["expected_answer"], item["reason"], item["review_reason"])
+                for peer in peers.values() for u in peer["units"] for item in (u["output"] or {}).get("items", [])]
+        for ix, row in enumerate(sorted(rows), 1):
+            marks.write_row(ix, 0, row)
+        marks.autofilter(0, 0, len(rows), 8)
+        marks.freeze_panes(1, 2)
     scatter = wb.add_chart({"type": "scatter", "subtype": "straight_with_markers"})
     markers = []
     for i, v in enumerate(peers.values(), 4):

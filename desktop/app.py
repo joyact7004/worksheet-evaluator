@@ -378,6 +378,10 @@ class AdminPage(QWidget):
         self.benchmark_report.setEnabled(False)
         self.benchmark_report.clicked.connect(self.open_benchmark_report)
         telemetry_bar.addWidget(self.benchmark_report)
+        self.web_benchmark = button("Web Lab benchmark", glyph="document", tone="info")
+        self.web_benchmark.setEnabled(False)
+        self.web_benchmark.clicked.connect(self.open_web_benchmark)
+        telemetry_bar.addWidget(self.web_benchmark)
         bx.addLayout(telemetry_bar)
         self.items = table(["Student / Class", "Worksheet", "Progress", "Score", "Tokens"])
         self.items.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
@@ -590,6 +594,7 @@ class AdminPage(QWidget):
             return
         job_dir = BATCH_OUTPUT / self.current_batch_id
         self.benchmark_report.setEnabled((job_dir / "report.html").is_file())
+        self.web_benchmark.setEnabled(not self.running and (job_dir / "batch.sqlite3").is_file())
         model, trace_rows = BatchTelemetry(job_dir / TRACE_FILE).snapshot()
         self.worksheet_steps = {}
         for step in trace_rows:
@@ -623,6 +628,11 @@ class AdminPage(QWidget):
             if token_cell.text() != token_count:
                 token_cell.setText(token_count)
                 token_cell.setToolTip(f"{token_count} recorded worksheet tokens. Open Run details for each call.")
+
+    def open_web_benchmark(self):
+        from .lab_benchmark import benchmark_actions
+        if self.current_batch_id:
+            benchmark_actions(self, BATCH_OUTPUT / self.current_batch_id)
 
     def open_benchmark_report(self):
         if self.current_batch_id:

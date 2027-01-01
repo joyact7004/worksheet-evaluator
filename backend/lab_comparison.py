@@ -76,7 +76,10 @@ def signature(stage, ctx):
         "transcribe": ("pages", "image_version", "prompt_hash"),
         "grade": ("source_sha", "rubric", "transcript", "guidance", "prompt_hash"),
     }[stage]
-    return sha256(engine.encoded({k: ctx.get(k) for k in keys}).encode()).hexdigest()
+    signature_inputs = {k: ctx.get(k) for k in keys}
+    if ctx.get("desktop_input_hash"):
+        signature_inputs["desktop_input_hash"] = ctx["desktop_input_hash"]
+    return sha256(engine.encoded(signature_inputs).encode()).hexdigest()
 
 
 # Only match a question marker at the start of a line. Decimal numbers in an
@@ -146,7 +149,7 @@ def comparison_data(c, batch):
     lookup = {t["id"]: t for t in trials}
     for r in c.execute(
         """SELECT x.trial_id,x.attempt_id,m.position,l.id AS member_id,s.id AS submission_id,
-        p.identity_state,p.detected_roll,k.key_json,a.source_sha,a.input_json,a.usage_json,a.fx,a.elapsed,a.output_json,a.error,a.status
+        p.identity_state,p.detected_roll,k.key_json,a.source_sha,a.input_json,a.usage_json,a.fx,a.elapsed,a.output_json,a.error,a.status,a.provider
         FROM lab_batch_trials t JOIN lab_batch_results x ON x.trial_id=t.id JOIN lab_attempts a ON a.id=x.attempt_id
         JOIN lab_batch_members m ON m.batch_id=t.batch_id AND m.run_id=x.run_id JOIN lab_runs l ON l.id=m.run_id
         JOIN submissions s ON s.id=l.submission_id LEFT JOIN school_copies p ON p.submission_id=s.id
@@ -166,7 +169,7 @@ def comparison_data(c, batch):
                 "status": r["status"],
                 "output": json.loads(r["output_json"] or "null"),
                 "error": r["error"],
-                "cost": rubric_metrics.event_inr({"usage": usage, "fx": r["fx"]}),
+                "cost": rubric_metrics.benchmark_inr({"usage": usage, "fx": r["fx"], "provider": r["provider"]}),
                 "time": r["elapsed"],
                 "reference": {
                     k: ctx[k] for k in ("transcript", "rubric", "guidance") if k in ctx
@@ -180,6 +183,10 @@ def comparison_data(c, batch):
                 else None,
                 "answers": {},
             }
+            if r["provider"] == "Desktop Codex":
+                tr["costBasis"] = f"Estimated at {usage['price_model']} token rates and ₹{r['fx']:g}/USD. Includes retries."
+                unit["calls"] = usage["calls"]
+                unit["tokens"] = usage["total_tokens"]
             if tr["step"] == "transcribe":
                 unit["questions"] = transcript_questions(unit["output"], r["key_json"])
                 unit["questionReviews"] = {}
@@ -401,6 +408,8 @@ def install_comparison(app, database, admin, storage):
         if not row:
             raise HTTPException(404, "Key unavailable.")
         ctx = json.loads(row["input_json"])
+        if not ctx.get("pdf"):
+            raise HTTPException(404, "The source PDF is unavailable.")
         pdf = engine.read_object(storage, ctx["pdf"])
         if engine.sha(pdf) != ctx["source_sha"]:
             raise HTTPException(409, "Stored PDF differs from the frozen key.")

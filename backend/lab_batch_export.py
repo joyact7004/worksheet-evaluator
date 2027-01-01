@@ -108,13 +108,17 @@ def export_run(batch,trial,rows,storage,review=None,*,comparison):
             r=items[0];ctx=json.loads(r["input_json"]);out=json.loads(r["output_json"] or "null")
             usage=json.loads(r["usage_json"] or "null") or {}
             copies=", ".join(f"C{x['position']:02d}" for x in items)
-            cost=rubric_metrics.event_inr({"usage":usage,"fx":r["fx"]})
+            cost=rubric_metrics.benchmark_inr({"provider":r["provider"],"usage":usage,"fx":r["fx"]})
             if cost is not None: known_cost.append(cost)
             if r["elapsed"] is not None: durations.append(r["elapsed"])
             reviews.write_row(ix,0,[aid,copies]);reviews.write_row(ix,2,saved["ratings"].get(aid,["",""]),edit)
             reviews.write_row(ix,4,[r["status"],cost,r["elapsed"],usage.get("prompt_tokens"),usage.get("completion_tokens"),
                              usage.get("total_tokens"),r["provider"],usage.get("cost"),r["fx"],r["error"]])
             reviews.write(ix,5,cost,money);reviews.write(ix,6,r["elapsed"],seconds)
+            if r["provider"]=="Desktop Codex":
+                reviews.write_row(0,14,["Estimated USD","Rate model","Calls incl. retries","Calls with usage"],header)
+                reviews.write_row(ix,14,[usage.get("estimated_usd"),usage.get("price_model"),usage.get("calls"),usage.get("observed")])
+                reviews.set_column(14,17,22)
             fields=list(rows_for(out)) if out is not None else [("Status",r["error"] or r["status"])]
             inputs={k:ctx[k] for k in ("source_label","page_count","crop_percent","identification_mode","identity_ref","rubric_ref","transcript_ref","prompt_hash","guidance_hash") if ctx.get(k) is not None}
             artifacts=[("Input",list(rows_for(inputs))),("Output",fields)]
@@ -146,6 +150,8 @@ def export_run(batch,trial,rows,storage,review=None,*,comparison):
                 if label in ("Frozen transcript","Frozen rubric","Teacher guidance"):
                     refs.append("<details><summary>"+label+"</summary>"+render_fields(fields_)+"</details>")
             amount="Unavailable" if cost is None else "₹"+rubric_metrics.inr_text(cost)
+            if r["provider"]=="Desktop Codex":
+                amount += " (estimate at " + escape(usage["price_model"]) + " rates, including retries)"
             elapsed="Unavailable" if r["elapsed"] is None else f'{r["elapsed"]:.2f} s'
             sections.append(f'<section id="{escape(aid)}"><h2>{copies} · {escape(r["student"]) if len(items)==1 else "Shared key"}</h2>'
                 f'<p>{escape(aid)} · {escape(r["status"])} · {amount} · {elapsed}</p><div class="grid">'
