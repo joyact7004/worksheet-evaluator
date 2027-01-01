@@ -17,17 +17,18 @@ from time import monotonic, sleep
 
 from batch_telemetry import BatchTelemetry, STEP_LABELS, TRACE_FILE, reported_usage
 from backend.rubric_metrics import setup_section
+from backend.desktop_pricing import ASTRA, ASTRA_RATES, REFERENCE, REFERENCE_RATES, token_usd
 
 
 # Standard USD rates per million tokens (uncached input, cached input, output).
 # Source links are included beside the assumptions in the exported report.
 RATES = {
-    "gpt-5.2-codex": (1.75, .175, 14),
+    REFERENCE: REFERENCE_RATES,
+    ASTRA: ASTRA_RATES,
     "gpt-5.3-codex": (1.75, .175, 14),
     "gpt-5.4": (2.50, .25, 15),
     "gpt-5.4-mini": (.75, .075, 4.50),
 }
-REFERENCE = "gpt-5.2-codex"
 INR_PER_USD = 92.31  # Federal Reserve H.10, 18 December 2026; fixed for comparisons.
 LEGACY_FILES = {
     "heading": "heading", "heading-v2": "heading", "key-candidate": "key",
@@ -139,8 +140,7 @@ def collect(directory):
 def token_cost(m, rates):
     if not m["observed"]:
         return None
-    return ((m["inputs"] - m["cached"]) * rates[0] + m["cached"] * rates[1]
-            + m["outputs"] * rates[2]) / 1_000_000
+    return token_usd(m["inputs"], m["cached"], m["outputs"], rates)
 
 
 def fmt(value, spec=",.0f"):
@@ -320,7 +320,8 @@ def detail(run, index):
 <h3>Step measurements</h3>{stage_table}<h3>Share of recorded tokens</h3>{''.join(share) or '<p>Token usage unavailable.</p>'}
 <p>{note}</p><small>{basis} assumption per million tokens: ${rates[0]:g} input, ${rates[1]:g} cached input,
  ${rates[2]:g} output. <a href="https://developers.openai.com/api/docs/models/{price_model}">{price_model} price source</a>.
- Standard-rate inference estimate only. Subscription billing, tools, long-context premiums and other fees are excluded.</small></details>"""
+ Standard short-context estimate. The estimate covers uncached input, cache reads and output.
+ Cache-write premiums, tools and subscription billing are excluded.</small></details>"""
 
 
 def scenario(runs):

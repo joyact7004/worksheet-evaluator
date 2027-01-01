@@ -65,3 +65,5 @@ class Database:
             for statement in script.split(";"):
                 if statement.strip():
                     conn.execute(statement)
+            from .desktop_pricing import refresh_astra_estimates
+            refresh_astra_estimates(conn)

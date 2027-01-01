@@ -155,15 +155,26 @@ class BatchLabTests(unittest.TestCase):
         data=self.req("GET",self.url+"/comparison")
         tr=next(t for t in data["trials"] if t["step"]=="transcribe")
         self.assertEqual([u["output"] for u in tr["units"]],["Q1. 1","Q1. 0"])
-        self.assertAlmostEqual(tr["units"][0]["cost"],.92)
+        expected_usd=((300-40)*8 + 40*.4 + 80*40)/1_000_000
+        self.assertAlmostEqual(tr["units"][0]["cost"],expected_usd*92)
         self.assertEqual(tr["units"][0]["tokens"],380)
         self.assertEqual(tr["units"][0]["calls"],2)
-        self.assertIn("reference",tr["costBasis"])
+        self.assertIn("$0.40 cache read",tr["costBasis"])
+        # Simulate an already-reviewed run stored with the old fallback estimate.
+        with self.fx.fixture.db.connect(write=True) as c:
+            aid=tr["units"][0]["id"]
+            old=c.execute("SELECT usage_json FROM lab_attempts WHERE id=?",(aid,)).fetchone()
+            usage={**json.loads(old["usage_json"]),"price_model":"gpt-5.2-codex","estimated_usd":.01}
+            c.execute("UPDATE lab_attempts SET usage_json=? WHERE id=?",(json.dumps(usage),aid))
+        self.fx.fixture.db.initialize()
+        self.fx.fixture.db.initialize()
+        restored=next(t for t in self.req("GET",self.url+"/comparison")["trials"] if t["id"]==tr["id"])
+        self.assertEqual(restored["units"],tr["units"])
         with self.archive(self.url+"/trials/"+ids["grade"]) as z:
             wb=load_workbook(BytesIO(z.read("scorecard.xlsx")),data_only=True)
             self.assertEqual(wb["Question marks"]["D2"].value,1)
             self.assertEqual(wb["Reviews"]["L2"].value,None)
-            self.assertEqual(wb["Reviews"]["O2"].value,.01)
+            self.assertAlmostEqual(wb["Reviews"]["O2"].value,expected_usd)
         self.req("POST",endpoint,{**pack,"model":"different"},409)
         bad={**pack,"source":"other","trials":{"transcribe":rows,"grade":[grades[0]]}}
         self.req("POST",endpoint,bad,409)

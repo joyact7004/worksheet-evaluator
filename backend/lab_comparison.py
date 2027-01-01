@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 from . import lab_engine as engine, rubric_metrics
+from .desktop_pricing import ASTRA, ASTRA_RATES
 from .lab import NO_STORE
 from .lab_batch import batch_row
 
@@ -185,6 +186,10 @@ def comparison_data(c, batch):
             }
             if r["provider"] == "Desktop Codex":
                 tr["costBasis"] = f"Estimated at {usage['price_model']} token rates and ₹{r['fx']:g}/USD. Includes retries."
+                if usage["price_model"] == ASTRA:
+                    inp, cached, out = ASTRA_RATES
+                    tr["costBasis"] = (f"Standard API estimate per 1M tokens: ${inp:g} input, ${cached:.2f} cache read, "
+                                       f"${out:g} output. ₹{r['fx']:g}/USD. Includes retries. Short context, excluding cache-write premiums.")
                 unit["calls"] = usage["calls"]
                 unit["tokens"] = usage["total_tokens"]
             if tr["step"] == "transcribe":

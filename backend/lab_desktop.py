@@ -13,6 +13,7 @@ from .lab import pages_for
 from .lab_batch import batch_row, members
 from .lab_engine import encoded
 from .models import Evaluation, ParsedKey
+from .desktop_pricing import ASTRA, REFERENCE, REFERENCE_RATES, astra_usage, meter_estimate
 
 
 class Metrics(BaseModel):
@@ -85,13 +86,27 @@ def import_pack(c, batch, pack):
             raise HTTPException(422, "Each distinct answer key needs one rubric result.")
         model = "Desktop Codex · " + pack.model + " (est.)"
         request_id = f"desktop:{pack.source}:{stage}"
-        fingerprint = sha256(encoded([model, created, [u.model_dump(mode="json") for u in entries]]).encode()).hexdigest()
+        evidence = [u.model_dump(mode="json") for u in entries]
+        def digest(rows):
+            return sha256(encoded([model, created, rows]).encode()).hexdigest()
+        original_hash = digest(evidence)
+        fingerprint = original_hash
+        if pack.model == ASTRA:
+            # Prices are derived. A corrected rate card must preserve results and manual reviews.
+            fingerprint = digest([{**e, "metrics": {k:v for k,v in e["metrics"].items()
+                                                     if k not in ("price_model", "estimated_usd")}} for e in evidence])
         old = c.execute("SELECT id FROM lab_batch_trials WHERE batch_id=? AND request_id=?",
                         (batch["id"], request_id)).fetchone()
         if old:
             saved = c.execute("""SELECT a.input_json FROM lab_attempts a JOIN lab_batch_results x ON x.attempt_id=a.id
                                   WHERE x.trial_id=? LIMIT 1""", (old["id"],)).fetchone()
-            if json.loads(saved["input_json"]).get("import_hash") != fingerprint:
+            accepted = {original_hash, fingerprint}
+            if pack.model == ASTRA:
+                # Runs imported before repricing hashed the complete fallback estimate.
+                accepted.add(digest([{**e, "metrics": {**e["metrics"], "price_model": REFERENCE,
+                                      "estimated_usd": meter_estimate(u.metrics.usage(), REFERENCE_RATES)}}
+                                     for e, u in zip(evidence, entries)]))
+            if json.loads(saved["input_json"]).get("import_hash") not in accepted:
                 raise HTTPException(409, "A different result already uses this desktop run ID.")
             result[stage] = old["id"]
             continue
@@ -119,7 +134,8 @@ def import_pack(c, batch, pack):
             c.execute("""INSERT INTO lab_attempts(id,run_id,request_id,stage,model,source_sha,input_json,status,
                        created_at,elapsed,fx,provider,usage_json,output_json) VALUES(?,?,?,?,?,?,?,'done',?,?,?,?,?,?)""",
                       (aid, member["id"], tid, stage, model, u.source_sha, encoded(ctx), created, u.metrics.seconds,
-                       u.metrics.fx, "Desktop Codex", encoded(u.metrics.usage()), encoded(output)))
+                       u.metrics.fx, "Desktop Codex", encoded(astra_usage(u.metrics.usage()) if pack.model == ASTRA
+                                                            else u.metrics.usage()), encoded(output)))
             for sid in u.copies:
                 c.execute("INSERT INTO lab_batch_results(trial_id,run_id,attempt_id) VALUES(?,?,?)", (tid, by_sid[sid]["id"], aid))
         result[stage] = tid
