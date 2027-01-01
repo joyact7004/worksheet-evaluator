@@ -38,7 +38,7 @@ function renderBatchHistory(selected){
 }
 async function selectBatchStage(){
   const s=$("batchStage").value;
-  const models=Object.entries(config.models);
+  const models=modelsForStage(s);
   if(s==="identify" && cohort.members.every(m=>m.school))models.unshift(["Local roll OCR","Local roll OCR · ₹0"]);
   options($("batchModel"),models,$("batchModel").value);
   $("batchReviewStage").value=s;await selectBatchModel();
@@ -69,12 +69,18 @@ function renderTrial(){
   const step=$("batchStage").value, members=cohort.members, model=$("batchModel").value;
   const active=trial?.results.some(r=>["queued","running"].includes(r.status));
   $("batchRun").textContent=(trial?"Run again":"Run "+batchNames[step].toLowerCase())+(step==="rubric"?" on shared keys":" on "+members.length+" copies");
-  const missing=members.filter(m=>(["transcribe","grade"].includes(step)&&!m.selection.identify)||
-    (step==="grade"&&!(m.selection.rubric&&m.selection.transcribe))||(step==="rubric"&&!m.selection.source));
-  $("batchRun").disabled=batchBusy||active||missing.length>0||(!config.configured&&model!=="Local roll OCR");
-  $("batchHint").textContent=missing.length?("Review inputs for "+missing.map(copyTag).join(", ")+". "+
-    ({transcribe:"Save an identification for every copy.",grade:"Save identification, transcript and rubric for every copy.",rubric:"Choose the answer key for every copy."}[step]||"")):
-    (step==="rubric"?"Each distinct PDF is processed once.":"Only this step runs. Every copy uses the selected model.");
+  const required={identify:[],rubric:["source"],transcribe:["identify"],grade:["identify","source","transcribe","rubric"]}[step];
+  const labels={identify:"Identification",source:"Answer key",transcribe:"Transcription",rubric:"Rubric"};
+  const reasons=[];
+  for (const input of required) {
+    const missing=members.filter(m=>!m.selection[input]);
+    if (missing.length) reasons.push(labels[input]+" missing for "+missing.map(copyTag).join(", ")+".");
+  }
+  if (reasons.length) reasons.push("Choose the missing inputs under Carry reviewed outputs forward, then click Save reviewed selections.");
+  if (!config.configured && model!=="Local roll OCR") reasons.push(config.configuration_error || "Configure OpenRouter to run this model.");
+  if (active) reasons.push("The displayed run is still in progress.");
+  $("batchRun").disabled=batchBusy||reasons.length>0;
+  $("batchHint").textContent=reasons.join(" ") || (step==="rubric"?"Each distinct PDF is processed once.":"Only this step runs. Every copy uses the selected model.");
   const unique=[...new Map((trial?.results||[]).map(r=>[r.id,r])).values()];
   const costs=unique.map(metricCost).filter(x=>x!=null),times=unique.filter(x=>x.elapsed!=null);
   $("batchMetrics").textContent=trial?[

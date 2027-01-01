@@ -47,7 +47,7 @@ PALETTE = [
 ]
 MODEL_COLORS = {
     m: PALETTE[i % len(PALETTE)]
-    for i, m in enumerate([*engine.MODELS, "Local roll OCR"])
+    for i, m in enumerate([*engine.COMMON_MODELS, "Local roll OCR", engine.ASTRA_63])
 }
 
 

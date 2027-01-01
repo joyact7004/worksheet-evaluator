@@ -142,6 +142,12 @@ class LabPilotTests(unittest.TestCase):
                     "usage":{"cost":0.001,"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}
         with patch("backend.lab_engine.call_openrouter",side_effect=reply):
             models=list(MODELS)
+            astra="openai/gpt-6.3-astra"
+            menus=self.request("GET","/lab/api/config")["stage_models"]
+            self.assertEqual({s for s,ids in menus.items() if astra in ids},{"grade","rubric"})
+            for stage in ("identify","transcribe"):
+                self.assertEqual(self.client.post(self.url+"/attempts",headers=self.headers,json={
+                    "stage":stage,"model":astra,"request_id":str(uuid4()),"revision":0}).status_code,422)
             request_id=str(uuid4())
             first=self.queue("identify",models[0],request_id)
             self.assertEqual(first,self.queue("identify",models[0],request_id))
@@ -155,19 +161,20 @@ class LabPilotTests(unittest.TestCase):
             self.assertEqual(self.state()["selection"]["source"],self.sha)
             self.choose("rubric","registered:base")
             self.assertEqual(len(calls),2)
-            candidate=self.queue("rubric",models[2])
+            candidate=self.queue("rubric",astra)
             self.worker.process_one()
             self.choose("rubric",candidate)
             self.assertEqual(self.request("GET",self.url+"/rubric?ref=registered:base"),self.key)
             transcript=self.queue("transcribe",models[3])
             self.worker.process_one()
             self.choose("transcribe",transcript)
-            grade=self.queue("grade",models[4])
+            grade=self.queue("grade",astra)
             self.worker.process_one()
             self.choose("grade",grade)
             self.assertFalse(self.worker.process_one())
             attempts=self.state()["attempts"]
             record=next(a for a in attempts if a["id"]==grade)
+            self.assertEqual([calls[2][0], calls[-1][0]],[astra,astra])
             self.assertEqual(record["input"]["rubric_ref"],candidate)
             self.assertEqual(record["input"]["transcript_ref"],transcript)
             self.assertEqual(record["usage"]["cost"],0.001)

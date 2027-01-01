@@ -212,7 +212,7 @@ def install_batch(app,database,storage,admin,worker):
     @app.post(prefix+"/{bid}/trials",status_code=202)
     def start(bid:str,body:StartTrial,user=Depends(admin)):
         local=body.model=="Local roll OCR"
-        if body.stage not in engine.STAGES or (body.stage!="identify" if local else body.model not in engine.MODELS):
+        if (body.stage != "identify" if local else body.model not in engine.MODELS_BY_STAGE.get(body.stage, {})):
             raise HTTPException(422,"Choose one available model for this step.")
         with database.connect(write=True) as c:
             b=batch_row(c,bid,user,lock=True)

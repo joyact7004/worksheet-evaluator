@@ -1,7 +1,7 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light"><title>Worksheet lab · ALC Learn</title>
 <link rel="stylesheet" href="/lab/assets/workspace.css"><link rel="stylesheet" href="/lab/assets/lab.css">
-<script defer src="/lab/assets/workspace.js"></script><script defer src="/lab/assets/lab.js?v=batch1"></script><script defer src="/lab/assets/lab_batch.js"></script></head>
+<script defer src="/lab/assets/workspace.js"></script><script defer src="/lab/assets/lab.js?v=stage-models"></script><script defer src="/lab/assets/lab_batch.js?v=stage-models"></script></head>
 <body class="ws-shell signed-out"><aside class="ws-host" data-workspace-nav aria-label="Workspace navigation">
 <nav class="ws-nav" data-section-nav id="stageNav" aria-label="Evaluation stages" hidden><p class="ws-nav-label">Evaluation stages</p><div id="stages"></div></nav></aside>
 <main>
@@ -16,7 +16,7 @@
 <details id="batchCreate"><summary>Choose worksheets and create a batch</summary><div class="actions"><button type="button" id="batchAll">Select all</button><button type="button" id="batchNone">Clear selection</button></div><div id="batchCopies" class="batchChecks"></div>
 <div class="filters"><label>Batch name<input id="batchName" maxlength="120"></label><button class="primary" id="batchNew">Create batch</button></div></details></div>
 <section id="batchWork" hidden><div class="paper"><h2 id="batchTitle"></h2><div class="filters"><label>Step<select id="batchStage"></select></label><label>Model<select id="batchModel"></select></label>
-<button class="primary" id="batchRun">Run on batch</button></div><p id="batchHint" class="hint"></p>
+<button class="primary" id="batchRun" aria-describedby="batchHint">Run on batch</button></div><p id="batchHint" class="hint" aria-live="polite"></p>
 <div class="sectionTitle"><h3>Runs for this step</h3><select id="batchHistory" aria-label="Run to inspect"></select></div><div id="batchMetrics" aria-live="polite"></div>
 <div class="actions"><a class="ws-action" id="batchComparison">Open model comparison</a><button id="batchDownload">Download batch result</button><button id="batchUpload">Import scored Excel</button><input id="batchFile" type="file" accept=".xlsx" hidden></div><div id="batchResults"></div><h3>Compare runs for this step</h3><div id="batchCompare"></div></div>
 <div class="paper"><h2>Carry reviewed outputs forward</h2><p>Choose an output for each copy. Saving your choices prepares inputs for a later run.</p>

@@ -21,7 +21,7 @@ from .storage import LocalStorage
 from .worksheet_match import matching_keys
 
 
-MODELS = {
+COMMON_MODELS = {
     "openai/gpt-6-luna": "GPT-6 Luna",
     "openai/gpt-6.1-terra": "GPT-6.1 Terra",
     "google/gemini-3.8-flash": "Gemini 3.8 Flash",
@@ -31,6 +31,11 @@ MODELS = {
     "qwen/qwen3.7-flash": "Qwen 3.7 Flash",
 }
 STAGES = ("identify", "rubric", "transcribe", "grade")
+ASTRA_63 = "openai/gpt-6.3-astra"
+MODELS = {**COMMON_MODELS, ASTRA_63: "GPT-6.3 Astra"}
+MODELS_BY_STAGE = {
+    stage: MODELS if stage in ("rubric", "grade") else COMMON_MODELS for stage in STAGES
+}
 CROP_PERCENT = 30
 MAX_PDF_PAGES = 32
 

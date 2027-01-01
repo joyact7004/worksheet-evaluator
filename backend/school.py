@@ -25,7 +25,7 @@ from .security import now
 HERE = Path(__file__).parent
 DEFAULT_RUBRIC_MODEL = "openai/gpt-6-luna"
 TEACHER_RUBRIC_MODELS = {
-    **engine.MODELS,
+    **engine.MODELS_BY_STAGE["rubric"],
     "openai/gpt-6.2-astra": "GPT-6.2 Astra",
 }
 COURSES = """SELECT c.id,c.class_id,c.subject,c.active,s.grade,s.section,s.center_id

@@ -191,7 +191,7 @@ class SchoolTests(unittest.TestCase):
         url = "/lab/api/runs/"+rid
         with patch("backend.school.read_roll",return_value=(None,"OCR_TIMEOUT")):
             self.req("POST",url+"/roll",expected=504)
-        models = self.req("GET","/lab/api/config")["models"]
+        models = self.req("GET","/lab/api/config")["stage_models"]["identify"]
         self.assertIn("qwen/qwen3.7-flash",models)
         raw = {"status":"readable","roll":"007"}
         def reply(request_url, *, json, headers, timeout):
@@ -386,6 +386,7 @@ class SchoolTests(unittest.TestCase):
             **lab_engine.MODELS,
             "moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro",
             "openai/gpt-6.2-astra": "GPT-6.2 Astra",
+            "openai/gpt-6.3-astra": "GPT-6.3 Astra",
         })
         self.assertEqual(menu["default_model"], "openai/gpt-6-luna")
         result = {"choices": [{"message": {"content": json.dumps(self.fixture.key)}}]}

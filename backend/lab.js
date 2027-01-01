@@ -6,6 +6,9 @@ let token = sessionStorage.getItem("alc.lab.token") || "";
 let config, runId, state, copies = [], stage = "identify", poll, messageTimer;
 let opened = 0, listVersion = 0, pendingClick, busy = false;
 const modelChoice = {}, objectURLs = new Map();
+function modelsForStage(step) {
+  return config.stage_models[step].map(id => [id, config.models[id]]);
+}
 const batchMode = !["single","school"].includes(new URLSearchParams(location.search).get("view"));
 
 function node(tag, text, cls) {
@@ -271,7 +274,7 @@ function render(){
   }));
   $("stageTitle").textContent=names[stage];renderInput();
   const schoolRoll=Boolean(state.school && stage==="identify");
-  const models=Object.entries(config.models);
+  const models=modelsForStage(stage);
   if(schoolRoll)models.unshift(["local","Local OCR · section roster (₹0)"]);
   options($("model"),models,modelChoice[schoolRoll?"schoolRoll":stage]);
   const localRoll=schoolRoll && $("model").value==="local";

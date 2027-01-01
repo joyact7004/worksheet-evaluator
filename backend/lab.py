@@ -307,7 +307,8 @@ def install_lab(app, database, storage, admin, worker):
             latest = conn.execute("""SELECT MAX(submission_date) AS day FROM submissions
                                      WHERE center_id=? AND status<>'UPLOADING'""", (user["center_id"],)).fetchone()["day"]
         config_error = engine.openrouter_config_error()
-        return {"models": engine.MODELS, "configured": config_error is None, "configuration_error": config_error,
+        return {"models": engine.MODELS, "stage_models": {s:list(m) for s,m in engine.MODELS_BY_STAGE.items()},
+                "configured": config_error is None, "configuration_error": config_error,
                 "crop_percent": engine.CROP_PERCENT, "latest_upload_date": latest}
 
     @app.post("/lab/api/open/{submission_id}")
@@ -550,7 +551,7 @@ def install_lab(app, database, storage, admin, worker):
 
     @app.post("/lab/api/runs/{rid}/attempts", status_code=202)
     def queue_step(rid: str, body: RunStep, user=Depends(admin)):
-        if body.model not in engine.MODELS or body.stage not in engine.STAGES:
+        if body.model not in engine.MODELS_BY_STAGE.get(body.stage, {}):
             raise HTTPException(422, "Choose a configured model and stage.")
         with database.connect(write=True) as conn:
             run = run_row(conn, rid, user, lock=True)

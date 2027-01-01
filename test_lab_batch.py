@@ -53,6 +53,9 @@ class BatchLabTests(unittest.TestCase):
         self.assertEqual(client.get(self.url,headers={"Authorization":"Bearer outside"}).status_code,404)
         self.assertEqual(client.get(self.url,headers={"Authorization":"Bearer student"}).status_code,403)
         a,b="moonshotai/kimi-k3.1-pro",next(iter(MODELS))
+        astra="openai/gpt-6.3-astra"
+        for stage in ("identify","transcribe"):
+            self.start(stage,astra,422)
         self.assertEqual(self.req("GET","/lab/api/config")["models"][a],"Kimi K3.1 Pro")
         self.start("transcribe",a,409)
         def provider(model,prompt,images,**limits):
@@ -75,7 +78,7 @@ class BatchLabTests(unittest.TestCase):
             self.assertTrue(all(r["output"]["identity_state"]=="candidate" for r in two))
             self.carry("identify",{r["member_id"]:r["id"] for r in [one[0],*two[1:]]})
             self.start("grade",a,409)
-            rubric=self.start("rubric",a);self.drain()
+            rubric=self.start("rubric",astra);self.drain()
             rules=self.req("GET",rubric)["results"]
             self.assertEqual(len(set(r["id"] for r in rules)),1)
             with self.archive(rubric) as z:
@@ -84,14 +87,14 @@ class BatchLabTests(unittest.TestCase):
             tr=self.start("transcribe",a);self.drain()
             ts=self.req("GET",tr)["results"]
             self.carry("transcribe",{v["member_id"]:v["id"] for v in ts})
-            grade=self.start("grade",a)
+            grade=self.start("grade",astra)
             self.assertEqual(calls.call_count,28)
             self.carry("rubric",{r["member_id"]:"registered:"+self.key for r in rules})
             self.drain()
             grades=self.req("GET",grade)["results"]
             self.assertTrue(all(g["input"]["rubric_ref"]==rules[0]["id"] and g["status"]=="done" for g in grades))
             self.assertEqual(calls.call_count,37)
-            self.assertEqual(sum(call.args[0]==a for call in calls.call_args_list),28)
+            self.assertEqual(sum(call.args[0]==astra for call in calls.call_args_list),10)
             self.assertFalse(self.fx.fixture.worker.process_one())
         with self.archive(identify) as z:
             self.assertEqual(len([s for s in z.namelist() if s.endswith(".jpg")]),9)
