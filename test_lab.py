@@ -144,7 +144,8 @@ class LabPilotTests(unittest.TestCase):
             models=list(MODELS)
             astra="openai/gpt-6.3-astra"
             menus=self.request("GET","/lab/api/config")["stage_models"]
-            self.assertEqual({s for s,ids in menus.items() if astra in ids},{"grade","rubric"})
+            for model_id in (astra, "openai/gpt-6.2-astra"):
+                self.assertEqual({s for s,ids in menus.items() if model_id in ids},{"grade","rubric"})
             for stage in ("identify","transcribe"):
                 self.assertEqual(self.client.post(self.url+"/attempts",headers=self.headers,json={
                     "stage":stage,"model":astra,"request_id":str(uuid4()),"revision":0}).status_code,422)

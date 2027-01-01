@@ -53,7 +53,7 @@ class BatchLabTests(unittest.TestCase):
         self.assertEqual(client.get(self.url,headers={"Authorization":"Bearer outside"}).status_code,404)
         self.assertEqual(client.get(self.url,headers={"Authorization":"Bearer student"}).status_code,403)
         a,b="moonshotai/kimi-k3.1-pro",next(iter(MODELS))
-        astra="openai/gpt-6.3-astra"
+        astra="openai/gpt-6.2-astra"
         for stage in ("identify","transcribe"):
             self.start(stage,astra,422)
         self.assertEqual(self.req("GET","/lab/api/config")["models"][a],"Kimi K3.1 Pro")

@@ -24,10 +24,7 @@ from .security import now
 
 HERE = Path(__file__).parent
 DEFAULT_RUBRIC_MODEL = "openai/gpt-6-luna"
-TEACHER_RUBRIC_MODELS = {
-    **engine.MODELS_BY_STAGE["rubric"],
-    "openai/gpt-6.2-astra": "GPT-6.2 Astra",
-}
+TEACHER_RUBRIC_MODELS = engine.MODELS_BY_STAGE["rubric"]
 COURSES = """SELECT c.id,c.class_id,c.subject,c.active,s.grade,s.section,s.center_id
              FROM school_courses c JOIN school_sections s ON s.class_id=c.class_id"""
 TEACHES = """EXISTS (SELECT 1 FROM teacher_class_subjects m WHERE m.class_id=c.class_id

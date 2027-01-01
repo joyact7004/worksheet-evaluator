@@ -31,8 +31,11 @@ COMMON_MODELS = {
     "qwen/qwen3.7-flash": "Qwen 3.7 Flash",
 }
 STAGES = ("identify", "rubric", "transcribe", "grade")
-ASTRA_63 = "openai/gpt-6.3-astra"
-MODELS = {**COMMON_MODELS, ASTRA_63: "GPT-6.3 Astra"}
+RUBRIC_AND_GRADING_MODELS = {
+    "openai/gpt-6.3-astra": "GPT-6.3 Astra",
+    "openai/gpt-6.2-astra": "GPT-6.2 Astra",
+}
+MODELS = {**COMMON_MODELS, **RUBRIC_AND_GRADING_MODELS}
 MODELS_BY_STAGE = {
     stage: MODELS if stage in ("rubric", "grade") else COMMON_MODELS for stage in STAGES
 }
