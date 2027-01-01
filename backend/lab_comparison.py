@@ -194,6 +194,7 @@ def comparison_data(c, batch):
                 unit["tokens"] = usage["total_tokens"]
             if tr["step"] == "transcribe":
                 unit["questions"] = transcript_questions(unit["output"], r["key_json"])
+            if tr["step"] in ("transcribe", "rubric"):
                 unit["questionReviews"] = {}
             tr["units"].append(unit)
             units[tid][aid] = unit
@@ -212,7 +213,8 @@ def comparison_data(c, batch):
         (bid,),
     ):
         unit = units[row["trial_id"]][row["attempt_id"]]
-        unit["questions"].setdefault(row["question"], "")
+        if "questions" in unit:
+            unit["questions"].setdefault(row["question"], "")
         unit["questionReviews"][row["question"]] = review_value(row)
     for tr in trials:
         inputs = [(u["copies"], u.pop("signature")) for u in tr["units"]]
@@ -282,12 +284,17 @@ def review_value(row):
 def apply_questions(c, bid, edits):
     if not edits:
         return
+    # Both stages use the original question-review table. Rubric IDs must come from the saved model output.
     allowed = {
-        (r["trial_id"], r["attempt_id"])
+        (r["trial_id"], r["attempt_id"]): (
+            {item["question_id"] for item in json.loads(r["rubric_json"])["items"]}
+            if r["rubric_json"] else None
+        )
         for r in c.execute(
-            """SELECT x.trial_id,x.attempt_id FROM lab_batch_trials t JOIN lab_batch_results x ON x.trial_id=t.id
-        JOIN lab_attempts a ON a.id=x.attempt_id WHERE t.batch_id=? AND t.stage='transcribe'
-        AND a.status NOT IN ('queued','running')""",
+            """SELECT DISTINCT x.trial_id,x.attempt_id,CASE WHEN t.stage='rubric' THEN a.output_json END AS rubric_json
+        FROM lab_batch_trials t JOIN lab_batch_results x ON x.trial_id=t.id JOIN lab_attempts a ON a.id=x.attempt_id
+        WHERE t.batch_id=? AND ((t.stage='transcribe' AND a.status NOT IN ('queued','running'))
+        OR (t.stage='rubric' AND a.status='done' AND a.output_json IS NOT NULL))""",
             (bid,),
         )
     }
@@ -305,10 +312,11 @@ def apply_questions(c, bid, edits):
             key[:2] not in allowed
             or key in seen
             or not e.question.strip()
-            or e.question != e.question.strip()
+            or (allowed.get(key[:2]) is None and e.question != e.question.strip())
+            or (allowed.get(key[:2]) is not None and e.question not in allowed[key[:2]])
         ):
             raise HTTPException(
-                409, "This transcription result or question is unavailable."
+                409, "This result or question is unavailable."
             )
         seen.add(key)
         value = e.value.model_dump() if e.value else None

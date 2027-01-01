@@ -98,7 +98,7 @@ function renderTrial(){
   const compares=cohort.trials.filter(t=>t.stage===step).map(t=>{
     const scores=Object.values(t.ratings),correct=t.manual_accuracy?.correct??scores.filter(v=>v==="Correct").length,reviewed=t.manual_accuracy?.reviewed??scores.length;
     const perCorrect=reviewed===t.units&&correct&&t.cost!=null?rupees(t.cost/correct):"—";
-    if(t.stage==="transcribe"){
+    if(t.stage==="transcribe" || t.stage==="rubric"){
       const q=t.question_scores;
       return node("p",modelLabel(t.model)+" · "+t.id.slice(0,8)+" · "+(q?.scored?
         (q.points/q.scored).toFixed(2)+"/5 · "+q.scored+" questions scored":"Question scores pending")+

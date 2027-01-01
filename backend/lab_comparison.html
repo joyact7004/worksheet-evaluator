@@ -101,6 +101,12 @@ a {color:var(--blue)}
 .questionReviews textarea,.addQuestion input {min-width:0;width:100%;font:inherit;border:1px solid #b8cadb;border-radius:5px;padding:6px}
 .addQuestion {display:flex;gap:8px;align-items:end}
 .questionReviews {min-width:min(50vw,480px)}
+.rubricFields {grid-template-columns:minmax(95px,.4fr) 1fr;align-items:start}
+.questionSummary {font-weight:650;margin:4px 0 8px;color:var(--navy)}
+.rubricDecision {margin:0;display:grid;gap:4px}
+.rubricDecision dt {font-size:12px;font-weight:650;color:var(--muted)}
+.rubricDecision dd {margin:0 0 5px;white-space:pre-wrap;overflow-wrap:anywhere}
+.rubricFlag {color:#814410;background:#fff3de;padding:5px 8px;border-radius:4px}
 @media screen and (max-width:650px){.questionFields{grid-template-columns:1fr}}
 @media print {.questionReviews fieldset{break-inside:avoid}.questionReviews label{font-size:10px}.questionReviews{min-width:0}}
 @page {size:A4 landscape;margin:10mm}

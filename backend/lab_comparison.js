@@ -63,8 +63,9 @@ function answer(t, u, k) {
   return cell ? cell.value : (u.answers[k] ?? null);
 }
 const done = (t) => t.units.length > 0 && t.units.every((u) => !['running', 'queued'].includes(u.status));
+const usesQuestionScores = step => step === 'transcribe' || step === 'rubric';
 function score(t) {
-  if (t.step === 'transcribe') return transcriptionScore(t, t.units);
+  if (usesQuestionScores(t.step)) return questionScore(t, t.units);
   let yes = 0,
     n = 0;
   for (const u of t.units) {
@@ -78,13 +79,14 @@ function score(t) {
 }
 const reviewKey = (t, u, q) => JSON.stringify([t.id, u.id, 'question', q]);
 function questionIds(t, u) {
+  if (t.step === 'rubric') return (u.output?.items || []).map(item => item.question_id);
   return [...new Set([...Object.keys(u.questions || {}), ...(addedQuestions.get(u.id) || [])])];
 }
 function questionReview(t, u, q) {
   const edit = changes.get(reviewKey(t, u, q));
   return edit ? edit.value : u.questionReviews?.[q];
 }
-function transcriptionScore(t, units) {
+function questionScore(t, units) {
   let points = 0, n = 0, total = 0;
   for (const u of units) for (const q of questionIds(t, u)) {
     total++;
@@ -94,7 +96,7 @@ function transcriptionScore(t, units) {
   return { points, n, total, p: n ? points / (5 * n) : null };
 }
 function reviewCoverage(t, sc) {
-  if (t.step === 'transcribe') return (sc.n ? (sc.points / sc.n).toFixed(2) + '/5 · ' : '') +
+  if (usesQuestionScores(t.step)) return (sc.n ? (sc.points / sc.n).toFixed(2) + '/5 · ' : '') +
     sc.n + '/' + sc.total + ' questions scored';
   return sc.yes + ' correct · ' + sc.n + '/' + sc.total + ' reviewed';
 }
@@ -396,17 +398,31 @@ function editQuestion(t, u, q, draft) {
   $('refresh').disabled = changes.size > 0 || saving;
   note(online ? 'Review edited. Save accuracy to Lab to keep these changes.' : 'Review edited. Download reviewed HTML to keep this copy.');
 }
+function rubricDecision(row, item) {
+  row.append(el('p', item.question_summary, 'questionSummary'));
+  const facts = el('dl', null, 'rubricDecision');
+  for (const [label, value] of [['Expected answer', item.expected_answer], ['Marking guidance', item.scoring_guidance]]) {
+    facts.append(el('dt', label), el('dd', value || 'Unspecified'));
+  }
+  row.append(facts, el('p', [item.max_marks + ' marks (' + item.marks_source + ')',
+    item.question_type.replaceAll('_',' '), 'Key page ' + item.source_page].join(' · '), 'hint'));
+  if (item.review_required) row.append(el('p', 'Flagged for review · ' + item.review_reason, 'rubricFlag'));
+}
 function questionEditor(t, u, tag, print) {
   const box = el('div', null, 'questionReviews');
+  const rubric = t.step === 'rubric';
   const draft = q => ({wrong_words:'', remarks:'', score:null, ...questionReview(t,u,q)});
-  const addRow = q => {
+  const addRow = (q, item) => {
     const row = el('fieldset'), title = el('legend', 'Question ' + q);
     row.append(title);
     const excerpt = u.questions?.[q];
-    if (excerpt) row.append(el('p', excerpt, 'out'));
+    if (rubric) rubricDecision(row, item);
+    else if (excerpt) row.append(el('p', excerpt, 'out'));
     else row.append(el('small', 'No matching transcript excerpt. See the full response.'));
-    const fields = el('div', null, 'questionFields');
-    for (const [key, name] of [['wrong_words','Wrongly transcribed words'],['remarks','Remarks'],['score','Score out of 5']]) {
+    const fields = el('div', null, rubric ? 'questionFields rubricFields' : 'questionFields');
+    const inputs = rubric ? [['score','Rubric accuracy / 5'],['remarks','Reviewer note (optional)']] :
+      [['wrong_words','Wrongly transcribed words'],['remarks','Remarks'],['score','Score out of 5']];
+    for (const [key, name] of inputs) {
       const label = el('label', name), value = draft(q)[key];
       if (print) label.append(el('span', key === 'score' ? (value == null ? 'Unscored' : value + ' / 5') : (value || '—'), 'out'));
       else {
@@ -431,9 +447,12 @@ function questionEditor(t, u, tag, print) {
     return row;
   };
   const rows = el('div');
-  questionIds(t,u).forEach(q => rows.append(addRow(q)));
+  if (rubric) {
+    for (const item of u.output?.items || []) rows.append(addRow(item.question_id,item));
+    if (!rows.childElementCount) rows.append(el('p', u.error || 'No generated questions to score.', 'hint'));
+  } else questionIds(t,u).forEach(q => rows.append(addRow(q)));
   box.append(rows);
-  if (!print && !['running','queued'].includes(u.status)) {
+  if (!rubric && !print && !['running','queued'].includes(u.status)) {
     const label = el('label', 'Question number or ID'), input=el('input');
     input.maxLength=120; label.append(input);
     const add=button('Add question', () => {
@@ -452,7 +471,7 @@ function table(t, print = false) {
   const table = el('table'),
     head = table.createTHead().insertRow(),
     keys = data.criteria[t.step];
-  ['Unit', 'Result', ...(t.step === 'transcribe' ? ['Question reviews'] : keys)].forEach((x) => head.append(el('th', x)));
+  ['Unit', 'Result', ...(usesQuestionScores(t.step) ? ['Question reviews'] : keys)].forEach((x) => head.append(el('th', x)));
   const body = table.createTBody();
   t.units.forEach((u, i) => {
     const row = body.insertRow(),
@@ -461,7 +480,11 @@ function table(t, print = false) {
     const col = row.insertCell();
     col.append(el('span', valueText(t, u)));
     if (u.calls != null) col.append(el('p',[u.calls+' model calls', u.tokens==null?'Usage incomplete':u.tokens.toLocaleString('en-IN')+' tokens', money(u.cost)+' estimated', seconds(u.time)].join(' · '),'hint'));
-    if (t.step === 'rubric') col.append(el('small', ' · ' + u.copies.join(', ')));
+    if (t.step === 'rubric') {
+      col.append(el('p', u.output?.worksheet_title || u.key || tag, 'questionSummary'), el('small', u.copies.join(', ')));
+      if (u.output?.max_score != null) col.append(el('p', u.output.max_score + ' total marks · ' + u.output.marking_basis, 'hint'));
+      if (u.output?.marking_notes) col.append(el('p', u.output.marking_notes, 'out'));
+    }
     if (t.step === 'identify' && u.recordedRoll != null)
       col.append(el('p', 'Roster record · ' + u.recordedRoll, 'hint'));
     const prev = t.legacy[u.id];
@@ -542,10 +565,15 @@ function table(t, print = false) {
         }
       col.append(d);
     }
-    if (t.step === 'transcribe') {
+    if (usesQuestionScores(t.step)) {
       for (const [label,value] of Object.entries(u.answers))
         col.append(el('p','Earlier review · ' + label + ': ' + (value ? 'Yes' : 'No'),'hint'));
-      row.insertCell().append(questionEditor(t,u,tag,print));
+      const cell = row.insertCell(), editor = questionEditor(t,u,tag,print);
+      if (t.step === 'rubric' && !print && u.output?.items?.length) {
+        const details = el('details'); details.open = i === 0;
+        details.append(el('summary', 'Review ' + u.output.items.length + ' question rubrics'), editor);
+        cell.append(details);
+      } else cell.append(editor);
       return;
     }
     for (const [j, k] of keys.entries()) {
@@ -606,7 +634,7 @@ function matrix(ts, print = false) {
     for (const t of ts) {
       const target = t.units.find(u => u.copies.join(', ') === copy), cell = row.insertCell();
       if (!target) { cell.textContent = '—'; continue; }
-      if (t.step === 'transcribe') { cell.textContent=reviewCoverage(t,transcriptionScore(t,[target])); continue; }
+      if (usesQuestionScores(t.step)) { cell.textContent=reviewCoverage(t,questionScore(t,[target])); continue; }
       const a = labels.map((k) => answer(t, target, k)),
         n = a.filter((v) => v !== null).length;
       cell.textContent =
@@ -665,7 +693,7 @@ function render() {
   $('stepTitle').textContent = data.steps[step];
   $('scopeHint').textContent = ts.length + ' model' + (ts.length === 1 ? '' : 's');
   $('editor').hidden = true;
-  $('config').hidden = !online || ['identify','transcribe'].includes(step);
+  $('config').hidden = !online || step !== 'grade';
   $('save').hidden = !online;
   $('save').disabled = !changes.size || saving;
   $('import').hidden = !online;
@@ -731,6 +759,7 @@ function render() {
   $('rule').textContent =
     step === 'identify'
       ? 'Yes means the model identified the correct roll number. Select the same answer again to clear it. Unreviewed copies are excluded.'
+      : step === 'rubric' ? 'Compare each generated rubric with the original answer key. Score its expected answer, marks and marking guidance together from 0 to 5. Each scored question counts once per key. Blank scores stay unreviewed.'
       : step === 'transcribe' ? 'Score each question from 0 to 5. Each scored question has equal weight. A blank score stays unreviewed. Add any missing question by ID.'
       : 'A unit is correct when every criterion is Yes. Only fully reviewed units enter the percentage. Select an answer again to clear it.';
 }
@@ -845,7 +874,7 @@ function preparePrint() {
         el('h1', data.steps[s]),
         el(
           'p',
-          'Mean INR and seconds for units with both measurements. ' + (s === 'transcribe' ? 'Accuracy uses scored questions out of five.' : 'Accuracy uses fully reviewed units.'),
+          'Mean INR and seconds for units with both measurements. ' + (usesQuestionScores(s) ? 'Accuracy uses scored questions out of five.' : 'Accuracy uses fully reviewed units.'),
         ),
       );
       const comp = el('div', null, 'compare'),
@@ -865,13 +894,13 @@ function preparePrint() {
         );
         const d = el('div', null, 'duo');
         d.append(bars(t, 'cost'), bars(t, 'time'));
-        r.append(d, table(t, true), el('h3', 'Model responses'));
-        t.units.forEach((u, j) => {
-          r.append(
-            el('h4', labelUnit(t, u, j)),
-            el('p', flatten(u.output) || u.error || u.status, 'printEvidence'),
-          );
-        });
+        r.append(d, table(t, true));
+        if (s !== 'rubric') {
+          r.append(el('h3', 'Model responses'));
+          t.units.forEach((u, j) => {
+            r.append(el('h4', labelUnit(t, u, j)), el('p', flatten(u.output) || u.error || u.status, 'printEvidence'));
+          });
+        }
         area.append(r);
       }
     }

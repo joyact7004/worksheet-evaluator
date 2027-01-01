@@ -179,7 +179,8 @@ def export_run(batch,trial,rows,storage,review=None,*,comparison):
             summary.write(row,0,name);summary.write_formula(row,1,formula,style,cached)
         summary.write("A19","How to review",header)
         for i,line in enumerate(["Open report.html for cross-model charts and evidence.html for this run’s original inputs.",
-                "Use Accuracy for stage-specific scoring. Reviews retains the original overall verdict.",
+                ("Score each question out of five on Question reviews." if trial["stage"] in ("rubric", "transcribe")
+                 else "Use Accuracy for stage-specific scoring.") + " Reviews retains the original overall verdict.",
                 "Log each error separately with the result ID, question, severity and correction.",
                 "Cost per correct requires a full review. Missing charges leave cost totals blank.",
                 "In the Lab, choose reviewed outputs and save before launching another step."],19):

@@ -185,6 +185,53 @@ class BatchLabTests(unittest.TestCase):
         self.assertEqual(len(shared),1)
         self.assertEqual(shared[0]["copies"],["C01","C02"])
 
+    def test_generated_rubric_scores_roundtrip_per_question_once_per_key(self):
+        self.create(2)
+        key = self.fx.fixture.key
+        first = key["items"][0]
+        rubric = {**key, "max_score":first["max_marks"]*2,
+                  "items":[first, {**first, "question_id":"2.b", "scoring_guidance":"Award for the stated method."}]}
+        raw = {"choices":[{"message":{"content":json.dumps(rubric)}}],"usage":{"cost":0}}
+        with patch("backend.lab_engine.call_openrouter",return_value=raw):
+            trial=self.start("rubric",list(MODELS)[0]);self.drain()
+        tid=trial.rsplit("/",1)[-1]
+        base=self.url+"/comparison"
+        def output():
+            units=next(t for t in self.req("GET",base)["trials"] if t["id"]==tid)["units"]
+            self.assertEqual(len(units),1)
+            return units[0]
+        u=output()
+        self.assertEqual(u["copies"],["C01","C02"])
+        self.assertEqual(u["questionReviews"],{})
+        review={"score":0,"remarks":"Wrong marking rule","wrong_words":""}
+        edit={"trial":tid,"result":u["id"],"question":"2.b","previous":None,"value":review}
+        def save(cell,expected=None):
+            return self.req("PUT",base+"/ratings",{"questions":[cell],"changes":[]},expected)
+        save({**edit,"question":"unknown"},409)
+        save({**edit,"value":{**review,"score":6}},422)
+        save(edit);save(edit)
+        self.assertEqual(output()["questionReviews"],{"2.b":review})
+        with self.archive(trial) as archive:
+            raw=archive.read("scorecard.xlsx")
+            wb=load_workbook(BytesIO(raw))
+            snap=load_workbook(BytesIO(raw),data_only=True)
+            self.assertEqual(snap["Run"]["B11"].value,1)
+            self.assertEqual(snap["Run"]["B13"].value,0)
+            self.assertEqual(snap["Question reviews"]["H3"].value,rubric["items"][1]["scoring_guidance"])
+            self.assertEqual(snap["Question reviews"]["E3"].value,first["expected_answer"])
+            self.assertEqual(snap["Question reviews"].max_row,3)
+        wb["Question reviews"]["G2"]=4
+        dest=BytesIO();wb.save(dest)
+        self.assertEqual(self.fx.client.post(trial+"/scores",headers=self.fx.admin,content=dest.getvalue()).status_code,200)
+        self.assertEqual(output()["questionReviews"][first["question_id"]],{"score":4,"remarks":"","wrong_words":""})
+        with self.archive(trial) as archive:
+            wb=load_workbook(BytesIO(archive.read("scorecard.xlsx")),data_only=True)
+            self.assertAlmostEqual(wb["Run"]["B13"].value,.4)
+        self.assertEqual(self.state()["trials"][0]["question_scores"]["scored"],2)
+        save({**edit,"value":None},409)
+        save({**edit,"previous":review,"value":None})
+        self.assertNotIn("2.b",output()["questionReviews"])
+
     def test_transcription_question_scores_and_mixed_input_export(self):
         self.create(2)
         first,second=list(MODELS)[:2]

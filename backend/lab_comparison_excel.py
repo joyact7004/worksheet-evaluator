@@ -18,7 +18,7 @@ def question_points(units):
     return len(scores), sum(scores)
 
 
-def write_question_sheet(wb, units, head, edit):
+def write_question_sheet(wb, units, head, edit, *, rubric):
     sheet = wb.add_worksheet("Question reviews")
     base = wb.add_worksheet("Question base")
     base.hide()
@@ -26,17 +26,23 @@ def write_question_sheet(wb, units, head, edit):
         "Result ID",
         "Copies",
         "Question",
-        "Transcript excerpt",
-        "Wrongly transcribed words",
+        "Question summary" if rubric else "Transcript excerpt",
+        "Expected answer" if rubric else "Wrongly transcribed words",
         "Remarks",
         "Score / 5",
     ]
-    head(sheet, 0, headers, [34, 12, 18, 50, 34, 45, 12])
+    widths = [34, 12, 18, 50, 34, 45, 12]
+    if rubric:
+        headers += ["Marking guidance", "Maximum marks", "Marks source", "Key page", "Question type", "Review reason"]
+        widths += [65, 14, 16, 12, 20, 42]
+    head(sheet, 0, headers, widths)
     sheet.freeze_panes(1, 3)
     base.write_row(0, 0, headers)
     row = 1
     for u in units:
-        for q, excerpt in u["questions"].items():
+        items = {item["question_id"]: item for item in (u["output"] or {}).get("items", [])} if rubric else {}
+        questions = {q: item["question_summary"] for q, item in items.items()} if rubric else u["questions"]
+        for q, excerpt in questions.items():
             review = u["questionReviews"].get(q, {})
             for ws in [sheet, base]:
                 for col, text in enumerate(
@@ -45,12 +51,15 @@ def write_question_sheet(wb, units, head, edit):
                         ", ".join(u["copies"]),
                         q,
                         excerpt,
-                        review.get("wrong_words", ""),
+                        items[q]["expected_answer"] if rubric else review.get("wrong_words", ""),
                         review.get("remarks", ""),
                     ]
                 ):
-                    ws.write_string(row, col, text, edit if col in (4, 5) else None)
+                    ws.write_string(row, col, text, edit if col == 5 or (col == 4 and not rubric) else None)
                 ws.write(row, 6, review.get("score"), edit)
+            if rubric:
+                item = items[q]
+                sheet.write_row(row, 7, [item[k] for k in ("scoring_guidance","max_marks","marks_source","source_page","question_type","review_reason")])
             row += 1
     sheet.data_validation(
         1,
@@ -66,6 +75,7 @@ def workbook_question_edits(book, tid, expected):
 
     if "Question reviews" not in book.sheetnames:
         return []
+    rubric = book["Run"]["B4"].value == "rubric"
 
     def read(sheet):
         if sheet.max_row > 20001:
@@ -76,7 +86,11 @@ def workbook_question_edits(book, tid, expected):
         ):
             if all(v is None for v in [aid, q, words, remarks, score]):
                 continue
-            q = str(q).strip() if q is not None else ""
+            q = str(q) if q is not None else ""
+            if rubric:
+                words = None
+            else:
+                q = q.strip()
             if aid not in expected or not q or (aid, q) in rows:
                 raise ValueError("Use a unique question ID for each result.")
             rows[aid, q] = (
@@ -152,9 +166,9 @@ def add_comparison(wb, data, trial_id):
         for i, w in enumerate(widths):
             sheet.set_column(i, i, w)
 
-    by_question = t["step"] == "transcribe"
+    by_question = t["step"] in ("transcribe", "rubric")
     if by_question:
-        write_question_sheet(wb, units, head, edit)
+        write_question_sheet(wb, units, head, edit, rubric=t["step"] == "rubric")
     else:
         answers = wb.add_worksheet("Accuracy")
         base = wb.add_worksheet("Accuracy base")
@@ -264,7 +278,10 @@ def add_comparison(wb, data, trial_id):
             if v["id"] == t["id"]:
                 comp.write_formula(i, 3, "=COUNT('Question reviews'!G:G)", None, n)
                 comp.write_formula(i, 4, "=SUM('Question reviews'!G:G)", None, yes)
-            total = sum(len(u["questions"]) for u in us)
+            if t["step"] == "rubric":
+                total = sum(len((u["output"] or {}).get("items", [])) for u in us)
+            else:
+                total = sum(len(u["questions"]) for u in us)
             comp.write_formula(
                 i,
                 5,
@@ -408,7 +425,7 @@ def add_comparison(wb, data, trial_id):
         summary.write_formula("B11", "=COUNT('Question reviews'!G:G)", None, n)
         summary.write("A12", "Points earned")
         summary.write_formula("B12", "=SUM('Question reviews'!G:G)", None, points)
-        summary.write("A13", "Transcription accuracy")
+        summary.write("A13", data["steps"][t["step"]] + " accuracy")
         summary.write_formula(
             "B13", '=IFERROR(B12/(5*B11),"")', pct, points / (5 * n) if n else ""
         )
@@ -417,7 +434,7 @@ def add_comparison(wb, data, trial_id):
             "B15", '=IFERROR(B12/B11,"")', None, points / n if n else ""
         )
         summary.write("A18", "Accuracy basis")
-        summary.write("B18", "Scored transcription questions")
+        summary.write("B18", "Scored rubric questions" if t["step"] == "rubric" else "Scored transcription questions")
     else:
         scoring_range = "Accuracy!C2:" + xl_rowcol_to_cell(len(units), last)
         has_matrix = f'COUNTIF({scoring_range},"Yes")+COUNTIF({scoring_range},"No")>0'
