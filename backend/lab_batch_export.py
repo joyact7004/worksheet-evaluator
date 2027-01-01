@@ -66,7 +66,9 @@ def read_scores(data,tid,expected):
                 raise ValueError("Check the result IDs and severities in Error log.")
             errors.append(row)
         from .lab_comparison_excel import workbook_edits, workbook_question_edits
-        return version,{"ratings":ratings,"errors":errors},workbook_edits(book,tid,expected),workbook_question_edits(book,tid,expected)
+        from .lab_grading_excel import workbook_teacher_edits
+        return (version, {"ratings":ratings,"errors":errors}, workbook_edits(book,tid,expected),
+                workbook_question_edits(book,tid,expected), workbook_teacher_edits(book))
     finally:
         book.close()
 
@@ -180,9 +182,11 @@ def export_run(batch,trial,rows,storage,review=None,*,comparison):
         summary.write("A19","How to review",header)
         for i,line in enumerate(["Open report.html for cross-model charts and evidence.html for this run’s original inputs.",
                 ("Score each question out of five on Question reviews." if trial["stage"] in ("rubric", "transcribe")
-                 else "Use Accuracy for stage-specific scoring.") + " Reviews retains the original overall verdict.",
+                 else "Enter each teacher mark once on Teacher marks. Question marks compares all graders."
+                 if trial["stage"] == "grade" else "Use Accuracy for stage-specific scoring.") + " Reviews retains the original overall verdict.",
                 "Log each error separately with the result ID, question, severity and correction.",
-                "Cost per correct requires a full review. Missing charges leave cost totals blank.",
+                ("Empty teacher marks are excluded. Zero counts as a mark." if trial["stage"] == "grade"
+                 else "Cost per correct requires a full review. Missing charges leave cost totals blank."),
                 "In the Lab, choose reviewed outputs and save before launching another step."],19):
             summary.merge_range(i,0,i,1,line,wrap);summary.set_row(i,28)
         summary.write_row(24,0,[trial["id"],review["version"] if review else ""]);summary.set_row(24,None,None,{"hidden":True})

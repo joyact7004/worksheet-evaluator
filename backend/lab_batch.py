@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from . import lab_engine as engine, rubric_metrics, school
 from .lab import NO_STORE, build_input, ensure_run, public_attempt, registry, row_or_404, rubric_value
 from .security import now
+from .lab_grading_review import apply_teacher_marks, grade_summaries
 
 
 class CreateBatch(BaseModel):
@@ -180,7 +181,10 @@ def install_batch(app,database,storage,admin,worker):
             question_scores={r["trial_id"]:dict(r) for r in c.execute("""
                 SELECT v.trial_id,COUNT(v.score) AS scored,SUM(v.score) AS points FROM lab_transcription_reviews v
                 JOIN lab_batch_trials t ON t.id=v.trial_id WHERE t.batch_id=? GROUP BY v.trial_id""",(bid,))}
+            grade_scores=grade_summaries(c,bid)
             for t in trials:
+                if t["stage"]=="grade":
+                    t["grade_score"]=grade_scores.get(t["id"])
                 t["question_scores"]=question_scores.get(t["id"])
                 marks=manual.get(t["id"],{})
                 full=[answers for answers in marks.values() if len(answers)==len(active_labels[t["stage"]])]
@@ -269,14 +273,17 @@ def install_batch(app,database,storage,admin,worker):
         from starlette.concurrency import run_in_threadpool
         from .lab_batch_export import read_scores
         with database.connect() as c:
-            batch_row(c,bid,user);trial_row(c,bid,tid)
+            batch_row(c,bid,user)
+            stage=trial_row(c,bid,tid)["stage"]
             expected={r["attempt_id"] for r in c.execute("SELECT attempt_id FROM lab_batch_results WHERE trial_id=?",(tid,))}
         data=bytearray()
         async for chunk in request.stream():
             data.extend(chunk)
             if len(data)>10_000_000:raise HTTPException(413,"Upload the scored Excel workbook, up to 10 MB.")
         try:
-            version,review,edits,questions=await run_in_threadpool(read_scores,bytes(data),tid,expected)
+            version,review,edits,questions,teacher_edits=await run_in_threadpool(read_scores,bytes(data),tid,expected)
+            if teacher_edits and stage!="grade":
+                raise ValueError("Teacher marks belong in a grading workbook.")
         except ValueError as exc:
             raise HTTPException(422,str(exc)[:170]) from exc
         except Exception as exc:
@@ -287,6 +294,7 @@ def install_batch(app,database,storage,admin,worker):
             old=c.execute("SELECT * FROM lab_batch_reviews WHERE trial_id=?",(tid,)).fetchone()
             apply_ratings(c,bid,edits)
             apply_questions(c,bid,questions)
+            apply_teacher_marks(c,bid,teacher_edits)
             if old and old["review_json"]==value:return {"saved":True}
             if version!=(old["version"] if old else ""):
                 raise HTTPException(409,"Newer scores exist. Download the latest workbook before editing.")

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 from . import lab_engine as engine, rubric_metrics
 from .desktop_pricing import ASTRA, ASTRA_RATES
+from .lab_grading_review import TeacherMarkEdit, apply_teacher_marks, teacher_marks
 from .lab import NO_STORE
 from .lab_batch import batch_row
 
@@ -224,6 +225,7 @@ def comparison_data(c, batch):
         "title": batch["title"],
         "steps": {s: v[0] for s, v in STEPS.items()},
         "criteria": criteria(c, bid),
+        "teacherMarks": teacher_marks(c, bid),
         "trials": trials,
     }
 
@@ -275,6 +277,7 @@ class QuestionEdit(BaseModel):
 class ReviewEdit(BaseModel):
     changes: list[Rating] = Field(max_length=20000)
     questions: list[QuestionEdit] = Field(default_factory=list, max_length=20000)
+    teacher_marks: list[TeacherMarkEdit] = Field(default_factory=list, max_length=20000)
 
 
 def review_value(row):
@@ -434,7 +437,8 @@ def install_comparison(app, database, admin, storage):
             batch_row(c, bid, user, lock=True)
             apply_ratings(c, bid, body.changes)
             apply_questions(c, bid, body.questions)
-        return {"saved": len(body.changes) + len(body.questions)}
+            apply_teacher_marks(c, bid, body.teacher_marks)
+        return {"saved": len(body.changes) + len(body.questions) + len(body.teacher_marks)}
 
     @app.put("/lab/api/batches/{bid}/comparison/criteria/{stage}")
     def update(bid: str, stage: str, body: CriterionEdit, user=Depends(admin)):

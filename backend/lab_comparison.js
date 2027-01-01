@@ -64,7 +64,36 @@ function answer(t, u, k) {
 }
 const done = (t) => t.units.length > 0 && t.units.every((u) => !['running', 'queued'].includes(u.status));
 const usesQuestionScores = step => step === 'transcribe' || step === 'rubric';
+const teacherKey = (member, question, maximum) => JSON.stringify(['teacher',member,question,maximum]);
+let savedTeacherMarks = new Map();
+function loadReport(report) {
+  data = report;
+  savedTeacherMarks = new Map((report.teacherMarks || []).map(r => [teacherKey(r.member,r.question,r.maximum), r.mark]));
+}
+function teacherMark(member, item) {
+  const key = teacherKey(member,item.question_id,item.max_marks);
+  return changes.has(key) ? changes.get(key).value : (savedTeacherMarks.get(key) ?? null);
+}
+const markText = n => Number(n.toFixed(6)).toString();
+function signedDifference(ai, teacher) {
+  if (teacher == null) return '—';
+  const d = Number((ai-teacher).toFixed(6));
+  return (d > 0 ? '+' : '') + d;
+}
+function gradeAgreement(units) {
+  let n=0, total=0, error=0, maximum=0, exact=0;
+  for (const u of units) for (const q of u.output?.items || []) {
+    total++;
+    const teacher = teacherMark(u.member,q);
+    if (teacher == null) continue;
+    n++; maximum+=q.max_marks; error+=Math.abs(q.awarded_marks-teacher);
+    if (q.awarded_marks===teacher) exact++;
+  }
+  return {n,total,error,maximum,exact,p: maximum ? Math.max(0,1-error/maximum) : null};
+}
+const gradeRule = 'Grading accuracy = 100 × (1 − total absolute mark difference ÷ total maximum marks on compared questions). Enter a teacher mark once per copy, question and maximum. Zero counts. Blanks and missing AI grades are excluded.';
 function score(t) {
+  if (t.step === 'grade') return gradeAgreement(t.units);
   if (usesQuestionScores(t.step)) return questionScore(t, t.units);
   let yes = 0,
     n = 0;
@@ -96,6 +125,8 @@ function questionScore(t, units) {
   return { points, n, total, p: n ? points / (5 * n) : null };
 }
 function reviewCoverage(t, sc) {
+  if (t.step === 'grade') return sc.n + '/' + sc.total + ' questions compared' +
+    (sc.n ? ' · ' + sc.exact + ' exact · ' + markText(sc.error) + ' marks absolute difference' : '');
   if (usesQuestionScores(t.step)) return (sc.n ? (sc.points / sc.n).toFixed(2) + '/5 · ' : '') +
     sc.n + '/' + sc.total + ' questions scored';
   return sc.yes + ' correct · ' + sc.n + '/' + sc.total + ' reviewed';
@@ -157,6 +188,7 @@ function button(text, fn, cls) {
 function select(label, entries, value, change) {
   const l = el('label', label),
     sel = el('select');
+  sel.setAttribute('aria-label', label);
   entries.forEach(([v, text]) => sel.add(new Option(text, v)));
   sel.value = value;
   sel.onchange = () => change(sel.value);
@@ -467,11 +499,67 @@ function questionEditor(t, u, tag, print) {
   }
   return box;
 }
+function gradeEditor(u, tag, print, first) {
+  const items = u.output?.items || [];
+  if (!items.length) return el('p', u.error || 'No AI marks available for this copy.', 'hint');
+  const wrap = el(print ? 'div' : 'details');
+  if (!print) {
+    wrap.open = first;
+    wrap.append(el('summary','Compare ' + items.length + ' question marks'));
+  }
+  const grid = el('table',null,'gradeMarks'), header=grid.createTHead().insertRow(), body=grid.createTBody();
+  for (const label of ['Question','Max','AI','Teacher','AI − teacher','Agreement']) header.append(el('th',label));
+  for (const q of items) {
+    const row=body.insertRow(), teacher=teacherMark(u.member,q);
+    if (print) row.insertCell().textContent=q.question_id;
+    else {
+      const evidence=el('details');
+      evidence.append(el('summary',q.question_id),el('p','Student answer · '+q.student_answer,'out'),
+        el('p','Expected answer · '+q.expected_answer,'out'),el('p','AI reasoning · '+q.reason,'out'));
+      row.insertCell().append(evidence);
+    }
+    row.insertCell().textContent=q.max_marks;
+    row.insertCell().textContent=q.awarded_marks;
+    const cell=row.insertCell(), delta=row.insertCell(), agreement=row.insertCell();
+    function showDifference(mark) {
+      delta.textContent=signedDifference(q.awarded_marks,mark);
+      agreement.textContent=mark == null ? '—' : pct({p:1-Math.abs(q.awarded_marks-mark)/q.max_marks});
+    }
+    showDifference(teacher);
+    if (print) {cell.textContent=teacher==null ? 'Unmarked' : teacher;continue;}
+    const input=el('input');input.type='number';input.min='0';input.max=q.max_marks;input.step='any';
+    input.placeholder='—';input.value=teacher ?? '';input.disabled=saving;
+    input.setAttribute('aria-label',tag+' · Question '+q.question_id+' · Teacher mark out of '+q.max_marks);
+    input.oninput=()=>{
+      if (online && input.validity.valid && (input.value === '' ? null : input.valueAsNumber) !== teacherMark(u.member,q))
+        $('save').disabled=false;
+    };
+    input.onchange=()=>{
+      if (!input.validity.valid) {
+        input.value=teacherMark(u.member,q) ?? '';
+        $('save').disabled=!changes.size || saving;
+        note('Enter a teacher mark between 0 and '+q.max_marks+'.'); return;
+      }
+      const key=teacherKey(u.member,q.question_id,q.max_marks), previous=savedTeacherMarks.get(key) ?? null;
+      const value=input.value==='' ? null : input.valueAsNumber;
+      if (value===previous) changes.delete(key);
+      else changes.set(key,{member:u.member,question:q.question_id,maximum:q.max_marks,previous,value});
+      showDifference(value);
+      $('save').disabled=!changes.size || saving;
+      $('refresh').disabled=changes.size>0 || saving;
+      refreshCharts(runs(step,group));
+      note(online ? 'Teacher mark updated across graders. Save accuracy to Lab to keep it.' : 'Download reviewed HTML to keep your teacher marks.');
+    };
+    cell.append(input);
+  }
+  wrap.append(grid);
+  return wrap;
+}
 function table(t, print = false) {
   const table = el('table'),
     head = table.createTHead().insertRow(),
     keys = data.criteria[t.step];
-  ['Unit', 'Result', ...(usesQuestionScores(t.step) ? ['Question reviews'] : keys)].forEach((x) => head.append(el('th', x)));
+  ['Unit', 'Result', ...(t.step==='grade' ? ['Grading accuracy'] : usesQuestionScores(t.step) ? ['Question reviews'] : keys)].forEach((x) => head.append(el('th', x)));
   const body = table.createTBody();
   t.units.forEach((u, i) => {
     const row = body.insertRow(),
@@ -576,11 +664,18 @@ function table(t, print = false) {
       } else cell.append(editor);
       return;
     }
+    let checks;
+    if (t.step==='grade') {
+      row.insertCell().append(gradeEditor(u,tag,print,i===0));
+      checks=el(print?'div':'details');
+      if (!print) checks.append(el('summary','Qualitative checks'));
+      col.append(checks);
+    }
     for (const [j, k] of keys.entries()) {
-      const cell = row.insertCell(),
-        val = answer(t, u, k);
+      const cell = checks ? el('div') : row.insertCell(), val = answer(t, u, k);
+      if (checks) {checks.append(cell);cell.append(el('small',k+' · '));}
       if (print) {
-        cell.textContent = val == null ? 'Unreviewed' : val ? 'Yes' : 'No';
+        cell.append(document.createTextNode(val == null ? 'Unreviewed' : val ? 'Yes' : 'No'));
         continue;
       }
       const choice = el('div', null, 'answer');
@@ -634,6 +729,10 @@ function matrix(ts, print = false) {
     for (const t of ts) {
       const target = t.units.find(u => u.copies.join(', ') === copy), cell = row.insertCell();
       if (!target) { cell.textContent = '—'; continue; }
+      if (t.step==='grade') {
+        const sc=gradeAgreement([target]);
+        cell.textContent=pct(sc)+' · '+sc.n+'/'+sc.total+' questions'; continue;
+      }
       if (usesQuestionScores(t.step)) { cell.textContent=reviewCoverage(t,questionScore(t,[target])); continue; }
       const a = labels.map((k) => answer(t, target, k)),
         n = a.filter((v) => v !== null).length;
@@ -656,16 +755,16 @@ function revoke() {
 }
 function marksTable(trials) {
   const rows = new Map(), table = el('table'), head = table.createTHead().insertRow();
-  for (const name of ['Copy', 'Question', ...trials.map(t => t.name)]) head.append(el('th', name));
+  for (const name of ['Copy', 'Question', 'Max', 'Teacher', ...trials.map(t => t.name)]) head.append(el('th', name));
   for (const t of trials) for (const u of t.units) for (const q of u.output?.items || []) {
-    const copy = u.copies.join(', '), id = String(q.question_id), key = JSON.stringify([copy,id]);
-    if (!rows.has(key)) rows.set(key, {copy, id, marks:new Map()});
-    rows.get(key).marks.set(t.id, q.awarded_marks + ' / ' + q.max_marks);
+    const copy = u.copies.join(', '), id = q.question_id, key = teacherKey(u.member,id,q.max_marks);
+    if (!rows.has(key)) rows.set(key, {copy, id, maximum:q.max_marks, teacher:teacherMark(u.member,q), marks:new Map()});
+    rows.get(key).marks.set(t.id, q.awarded_marks);
   }
   const body = table.createTBody();
-  for (const {copy,id,marks} of [...rows.values()].sort((a,b) => a.copy.localeCompare(b.copy) || a.id.localeCompare(b.id, 'en', {numeric:true}))) {
+  for (const {copy,id,maximum,teacher,marks} of [...rows.values()].sort((a,b) => a.copy.localeCompare(b.copy) || a.id.localeCompare(b.id, 'en', {numeric:true}))) {
     const row = body.insertRow();
-    for (const v of [copy,id,...trials.map(t => marks.get(t.id) ?? '—')]) row.insertCell().textContent = v;
+    for (const v of [copy,id,maximum,teacher ?? '—',...trials.map(t => marks.get(t.id) ?? '—')]) row.insertCell().textContent = v;
   }
   return table;
 }
@@ -694,6 +793,7 @@ function render() {
   $('scopeHint').textContent = ts.length + ' model' + (ts.length === 1 ? '' : 's');
   $('editor').hidden = true;
   $('config').hidden = !online || step !== 'grade';
+  $('config').textContent = 'Edit qualitative checks';
   $('save').hidden = !online;
   $('save').disabled = !changes.size || saving;
   $('import').hidden = !online;
@@ -761,7 +861,7 @@ function render() {
       ? 'Yes means the model identified the correct roll number. Select the same answer again to clear it. Unreviewed copies are excluded.'
       : step === 'rubric' ? 'Compare each generated rubric with the original answer key. Score its expected answer, marks and marking guidance together from 0 to 5. Each scored question counts once per key. Blank scores stay unreviewed.'
       : step === 'transcribe' ? 'Score each question from 0 to 5. Each scored question has equal weight. A blank score stays unreviewed. Add any missing question by ID.'
-      : 'A unit is correct when every criterion is Yes. Only fully reviewed units enter the percentage. Select an answer again to clear it.';
+      : gradeRule;
 }
 function start(focus) {
   group = '';
@@ -806,10 +906,15 @@ async function saveCells(cells) {
   saving = true;
   render();
   try {
-    await request(endpoint + '/ratings', { changes: cells.filter(c => !('question' in c)), questions: cells.filter(c => 'question' in c) });
-    data = await request(endpoint);
+    await request(endpoint + '/ratings', {
+      changes: cells.filter(c => 'criterion' in c),
+      questions: cells.filter(c => 'question' in c && !('member' in c)),
+      teacher_marks: cells.filter(c => 'member' in c),
+    });
+    loadReport(await request(endpoint));
     for (const cell of cells) {
-      const k = JSON.stringify('question' in cell ? [cell.trial,cell.result,'question',cell.question] : [cell.trial, cell.result, cell.criterion]);
+      const k = 'member' in cell ? teacherKey(cell.member,cell.question,cell.maximum)
+        : JSON.stringify('question' in cell ? [cell.trial,cell.result,'question',cell.question] : [cell.trial, cell.result, cell.criterion]);
       if (changes.get(k)?.value === cell.value) changes.delete(k);
     }
     note('Manual accuracy saved to the Lab.');
@@ -823,7 +928,7 @@ $('snapshot').onclick = guard(snapshot);
 $('refresh').onclick = guard(async () => {
   if (changes.size) throw Error('Save your current edits before refreshing.');
   const focus = current;
-  data = await request(endpoint);
+  loadReport(await request(endpoint));
   start(focus);
   note('Comparison refreshed.');
 });
@@ -857,7 +962,7 @@ $('apply').onclick = guard(async () => {
     .map((x) => x.trim())
     .filter(Boolean);
   await request(endpoint + '/criteria/' + step, { previous: data.criteria[step], labels });
-  data = await request(endpoint);
+  loadReport(await request(endpoint));
   render();
   note('Criteria saved for this step. Unchanged criteria retain their scores.');
 });
@@ -874,7 +979,7 @@ function preparePrint() {
         el('h1', data.steps[s]),
         el(
           'p',
-          'Mean INR and seconds for units with both measurements. ' + (usesQuestionScores(s) ? 'Accuracy uses scored questions out of five.' : 'Accuracy uses fully reviewed units.'),
+          'Mean INR and seconds for units with both measurements. ' + (s === 'grade' ? gradeRule : usesQuestionScores(s) ? 'Accuracy uses scored questions out of five.' : 'Accuracy uses fully reviewed units.'),
         ),
       );
       const comp = el('div', null, 'compare'),
@@ -919,9 +1024,10 @@ window.addEventListener('beforeunload', (e) => {
   }
 });
 guard(async () => {
-  data = payload.data || (await request(endpoint));
+  loadReport(payload.data || (await request(endpoint)));
   for (const c of payload.edits || []) {
-    if ('question' in c) {
+    if ('member' in c) changes.set(teacherKey(c.member,c.question,c.maximum),c);
+    else if ('question' in c) {
       const ids=addedQuestions.get(c.result) || new Set(); ids.add(c.question); addedQuestions.set(c.result,ids);
       changes.set(JSON.stringify([c.trial,c.result,'question',c.question]), c);
     } else changes.set(JSON.stringify([c.trial,c.result,c.criterion]), c);

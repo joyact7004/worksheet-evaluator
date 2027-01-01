@@ -107,6 +107,11 @@ a {color:var(--blue)}
 .rubricDecision dt {font-size:12px;font-weight:650;color:var(--muted)}
 .rubricDecision dd {margin:0 0 5px;white-space:pre-wrap;overflow-wrap:anywhere}
 .rubricFlag {color:#814410;background:#fff3de;padding:5px 8px;border-radius:4px}
+.gradeMarks {font-variant-numeric:tabular-nums;margin-top:10px}
+.gradeMarks th,.gradeMarks td {vertical-align:top;text-align:right}
+.gradeMarks th:first-child,.gradeMarks td:first-child {text-align:left}
+.gradeMarks input {width:5em;color:var(--navy);background:#edf5ff;border:1px solid #9ab8d2;border-radius:5px;padding:5px 7px;font:inherit;text-align:right}
+.gradeMarks input:focus-visible {outline:2px solid var(--blue)}
 @media screen and (max-width:650px){.questionFields{grid-template-columns:1fr}}
 @media print {.questionReviews fieldset{break-inside:avoid}.questionReviews label{font-size:10px}.questionReviews{min-width:0}}
 @page {size:A4 landscape;margin:10mm}

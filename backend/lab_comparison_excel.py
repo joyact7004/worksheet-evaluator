@@ -2,6 +2,8 @@
 
 from xlsxwriter.utility import xl_col_to_name, xl_rowcol_to_cell
 
+from .lab_grading_excel import grading_sheets
+
 
 def scored(trial, labels):
     complete = [u for u in trial["units"] if all(k in u["answers"] for k in labels)]
@@ -237,6 +239,8 @@ def add_comparison(wb, data, trial_id):
     ]
     if by_question:
         cols[3:5] = ["Questions scored", "Points earned"]
+    elif t["step"] == "grade":
+        cols[3:6] = ["Questions compared", "Absolute mark difference", "Grading accuracy"]
     cols += ["Input set", "Paired units"]
     head(comp, 3, cols, [24, 35, 10, 18, 15, 17, 18, 17, 16, 18, 22])
     model_runs = {}
@@ -254,16 +258,7 @@ def add_comparison(wb, data, trial_id):
         peers[model] = (finished or history)[-1]
     peers[t["model"]] = t
     if t["step"] == "grade":
-        marks = wb.add_worksheet("Question marks")
-        head(marks, 0, ["Copy", "Question", "Model", "Awarded", "Maximum", "Student answer", "Expected answer", "Reason", "Review reason"],
-             [12, 16, 36, 12, 12, 55, 55, 55, 40])
-        rows = [(u["copies"][0], item["question_id"], peer["name"], item["awarded_marks"], item["max_marks"],
-                 item["student_answer"], item["expected_answer"], item["reason"], item["review_reason"])
-                for peer in peers.values() for u in peer["units"] for item in (u["output"] or {}).get("items", [])]
-        for ix, row in enumerate(sorted(rows), 1):
-            marks.write_row(ix, 0, row)
-        marks.autofilter(0, 0, len(rows), 8)
-        marks.freeze_panes(1, 2)
+        grade_ranges = grading_sheets(wb, peers.values(), data["teacherMarks"], head, edit)
     scatter = wb.add_chart({"type": "scatter", "subtype": "straight_with_markers"})
     markers = []
     for i, v in enumerate(peers.values(), 4):
@@ -272,7 +267,9 @@ def add_comparison(wb, data, trial_id):
         size = len(us)
         excel = i + 1
         comp.write_row(i, 0, [v["name"], v["id"], size, n, yes])
-        if by_question:
+        if t["step"] == "grade":
+            grade_ranges[v["id"]].write_comparison(comp, i, pct)
+        elif by_question:
             n, yes = question_points(us)
             comp.write_row(i, 3, [n, yes])
             if v["id"] == t["id"]:
@@ -377,7 +374,7 @@ def add_comparison(wb, data, trial_id):
             [
                 "INR",
                 "Seconds",
-                "Mean score / 5" if by_question else "All criteria correct",
+                "Mean score / 5" if by_question else "Grading accuracy" if t["step"] == "grade" else "All criteria correct",
             ],
             fmt,
         )
@@ -386,6 +383,9 @@ def add_comparison(wb, data, trial_id):
             i = positions[", ".join(u["copies"])]
             per_copy.write(i, first, u["cost"], money)
             per_copy.write(i, first + 1, u["time"], sec)
+            if t["step"] == "grade":
+                grade_ranges[peer["id"], u["member"]].write_accuracy(per_copy, i, first + 2, pct)
+                continue
             if by_question:
                 count, points = question_points([u])
                 avg = points / count if count else ""
@@ -419,7 +419,20 @@ def add_comparison(wb, data, trial_id):
             else:
                 per_copy.write(i, first + 2, result)
     summary = wb.get_worksheet_by_name("Run")
-    if by_question:
+    if t["step"] == "grade":
+        result = grade_ranges[t["id"]]
+        model_row = list(peers).index(t["model"]) + 5
+        for row, label, col, cache in ((10, "Questions compared", "D", result.paired),
+                                       (11, "Absolute mark difference", "E", result.error)):
+            summary.write(row, 0, label)
+            summary.write_formula(row, 1, f"='Model comparison'!{col}{model_row}", None, cache)
+        summary.write("A13", "Grading accuracy")
+        result.write_accuracy(summary, 12, 1, pct)
+        summary.write("A15", "Mean absolute difference (marks)")
+        summary.write_formula("B15", '=IFERROR(B12/B11,"")', None, result.error / result.paired if result.paired else "")
+        summary.write("A18", "Accuracy basis")
+        summary.write("B18", "1 − total absolute difference / maximum marks on compared questions")
+    elif by_question:
         n, points = question_points(units)
         summary.write("A11", "Questions scored")
         summary.write_formula("B11", "=COUNT('Question reviews'!G:G)", None, n)

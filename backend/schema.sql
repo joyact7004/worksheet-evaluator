@@ -313,3 +313,10 @@ CREATE TABLE IF NOT EXISTS lab_transcription_reviews (
     score INTEGER CHECK(score BETWEEN 0 AND 5),
     PRIMARY KEY(trial_id,attempt_id,question)
 );
+CREATE TABLE IF NOT EXISTS lab_teacher_marks (
+    batch_id TEXT NOT NULL, run_id TEXT NOT NULL, question TEXT NOT NULL,
+    maximum DOUBLE PRECISION NOT NULL CHECK(maximum>0),
+    mark DOUBLE PRECISION NOT NULL CHECK(mark>=0 AND mark<=maximum),
+    PRIMARY KEY(batch_id,run_id,question,maximum),
+    FOREIGN KEY(batch_id,run_id) REFERENCES lab_batch_members(batch_id,run_id)
+);

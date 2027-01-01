@@ -185,6 +185,75 @@ class BatchLabTests(unittest.TestCase):
         self.assertEqual(len(shared),1)
         self.assertEqual(shared[0]["copies"],["C01","C02"])
 
+    def test_grading_accuracy_shares_teacher_marks_and_roundtrips_excel(self):
+        self.create(2)
+        members = self.state()["members"]
+        key = self.fx.fixture.key
+        rubric = {**key, "max_score": 6, "items": [
+            {**key["items"][0], "question_type": "short_answer", "question_id": q, "max_marks": maximum}
+            for q, maximum in [("1.a", 4), ("2", 2)]]}
+        def import_grader(model, awards):
+            result = {**AI, "score": sum(awards), "max_score": 6, "items": [
+                {**AI["items"][0], "question_id": q["question_id"], "max_marks": q["max_marks"], "awarded_marks": award}
+                for q, award in zip(rubric["items"], awards)]}
+            rows = [{"copies": [sid], "source_sha": member["selection"]["source"], "transcript": "Q1. Work shown",
+                     "rubric": rubric, "output": result, "metrics": {"calls": 1, "observed": 1, "fx": 90,
+                     "price_model": "sample", "input_tokens": 10, "cached_tokens": 0, "output_tokens": 5,
+                     "seconds": 1, "estimated_usd": .01}}
+                    for sid, member in zip(self.ids, members)]
+            return self.req("POST", self.url+"/desktop-import", {"version": 1, "source": model, "model": model,
+                "started": "2027-01-01T06:00:00Z", "trials": {"grade": rows}})["grade"]
+        first, second = import_grader("grader-a", [3, 0]), import_grader("grader-b", [2, 1])
+        grade_url = self.url + "/trials/" + first
+        review = self.url + "/comparison/ratings"
+        def save(*edits, expected=None):
+            return self.req("PUT", review, {"changes": [], "teacher_marks": list(edits)}, expected)
+        one = {"member": members[0]["id"], "question": "1.a", "maximum": 4, "previous": None, "value": 2}
+        two = {**one, "question": "2", "maximum": 2, "value": 1}
+        save(one, two)
+        save(one, two)  # An identical retry is harmless.
+        save({**one, "member": "outside"}, expected=409)
+        save({**one, "maximum": 3}, expected=409)
+        save({**one, "value": 4.5}, expected=422)
+        save({**one, "previous": 2, "value": 1.5}, {**two, "value": 2}, expected=409)
+        stats = {t["id"]: t["grade_score"] for t in self.state()["trials"]}
+        self.assertEqual(stats[first], {"reviewed": 2, "maximum": 6, "error": 2})
+        self.assertEqual(stats[second]["error"], 0)
+        with self.archive(grade_url) as archive:
+            raw = archive.read("scorecard.xlsx")
+            calc = load_workbook(BytesIO(raw), data_only=True)
+            self.assertAlmostEqual(calc["Run"]["B13"].value, 1-2/6)
+            self.assertEqual(calc["Teacher marks"].max_row, 5)  # 2 copies × 2 questions, shared by both models.
+            score_rows = {r[1]:r for r in list(calc["Model comparison"].values)[4:6]}
+            self.assertEqual(score_rows[second][5], 1)
+            self.assertEqual(score_rows[first][8], .5)
+            question_rows = [r for r in list(calc["Question marks"].values)[1:] if r[0] == "C01" and "grader-a" in r[2]]
+            self.assertEqual([r[10] for r in question_rows], [1, -1])
+        wb = load_workbook(BytesIO(raw))
+        sheet = wb["Teacher marks"]
+        self.assertEqual(sheet["E2"].value, 2)
+        sheet["E2"] = 2.5
+        sheet["E3"] = None
+        sheet["E5"] = 0
+        dest = BytesIO()
+        wb.save(dest)
+        for _ in range(2):
+            response = self.fx.client.post(grade_url+"/scores", headers=self.fx.admin, content=dest.getvalue())
+            self.assertEqual(response.status_code, 200, response.text[:200])
+        saved = self.req("GET", self.url+"/comparison")["teacherMarks"]
+        self.assertEqual({(r["member"], r["question"]):r["mark"] for r in saved},
+                         {(members[0]["id"], "1.a"): 2.5, (members[1]["id"], "2"): 0})
+        with self.archive(grade_url) as archive:
+            calc = load_workbook(BytesIO(archive.read("scorecard.xlsx")), data_only=True)
+            self.assertAlmostEqual(calc["Run"]["B13"].value, 1-.5/6)
+            self.assertEqual(calc["Run"]["B11"].value, 2)
+        save({**one, "previous": 2.5, "value": None})
+        save({**two, "member": members[1]["id"], "previous": 0, "value": None})
+        self.assertEqual(self.req("GET", self.url+"/comparison")["teacherMarks"], [])
+        with self.archive(grade_url) as archive:
+            calc = load_workbook(BytesIO(archive.read("scorecard.xlsx")), data_only=True)
+            self.assertIn(calc["Run"]["B13"].value, (None, ""))
+
     def test_generated_rubric_scores_roundtrip_per_question_once_per_key(self):
         self.create(2)
         key = self.fx.fixture.key

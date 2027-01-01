@@ -98,6 +98,11 @@ function renderTrial(){
   const compares=cohort.trials.filter(t=>t.stage===step).map(t=>{
     const scores=Object.values(t.ratings),correct=t.manual_accuracy?.correct??scores.filter(v=>v==="Correct").length,reviewed=t.manual_accuracy?.reviewed??scores.length;
     const perCorrect=reviewed===t.units&&correct&&t.cost!=null?rupees(t.cost/correct):"—";
+    if(t.stage==="grade"){
+      const s=t.grade_score;
+      const accuracy=s?.maximum ? (100*(1-s.error/s.maximum)).toFixed(1)+"% grading accuracy · "+s.reviewed+" questions compared" : "Awaiting teacher marks";
+      return node("p",modelLabel(t.model)+" · "+t.id.slice(0,8)+" · "+accuracy+" · "+rupees(t.cost)+" · "+b(t.seconds)+" cumulative","batchRow");
+    }
     if(t.stage==="transcribe" || t.stage==="rubric"){
       const q=t.question_scores;
       return node("p",modelLabel(t.model)+" · "+t.id.slice(0,8)+" · "+(q?.scored?
