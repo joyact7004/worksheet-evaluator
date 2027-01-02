@@ -1,6 +1,6 @@
 """Cross-model batch reports and version-aware, manual review criteria."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from colorsys import hls_to_rgb
 from hashlib import sha256
 from pathlib import Path
@@ -119,6 +119,55 @@ def transcript_questions(output, key_json):
     return {k: v.strip() for k, v in questions.items()}
 
 
+def reading_identity(output, subject):
+    heading = output.get("heading") or {}
+    return (output.get("student_name") or heading.get("student_name"),
+            output.get("detected_roll") or heading.get("roll_number"),
+            heading.get("subject") or subject)
+
+
+def report_copy_labels(c, bid, trials):
+    readings = defaultdict(dict)
+    for t in trials:
+        if t["step"] == "identify":
+            for u in t["units"]:
+                if u["status"] == "done" and u["output"]:
+                    readings[u["member"]][u["id"]] = u["output"]
+    labels = {}
+    for r in c.execute("""SELECT m.position,m.run_id,m.selection,s.subject,p.identity_state,p.detected_roll,
+            u.name,d.detected_student_name FROM lab_batch_members m JOIN lab_runs l ON l.id=m.run_id
+            JOIN submissions s ON s.id=l.submission_id JOIN users u ON u.id=s.student_id
+            LEFT JOIN school_copies p ON p.submission_id=s.id
+            LEFT JOIN submission_identity d ON d.submission_id=s.id WHERE m.batch_id=? ORDER BY m.position""", (bid,)):
+        outputs = readings[r["run_id"]]
+        ref = json.loads(r["selection"]).get("identify")
+        name, roll, subject = None, None, r["subject"]
+        qualifier = None
+        if r["identity_state"] == "confirmed":
+            name, roll = r["name"], r["detected_roll"]
+        elif ref in outputs:
+            name, roll, subject = reading_identity(outputs[ref], subject)
+        elif r["identity_state"] == "matched":
+            name, roll = r["name"], r["detected_roll"]
+        elif r["detected_student_name"] and not r["identity_state"]:
+            name = r["detected_student_name"]
+        else:
+            candidates = {reading_identity(v, subject) for v in outputs.values()
+                          if v.get("identity_state") in (None, "candidate", "matched", "confirmed")}
+            if len(candidates) == 1:
+                name, roll, subject = candidates.pop()
+                qualifier = "Unreviewed"
+        position = r["position"]
+        label = name or f"Worksheet {position}"
+        parts = [label, f"Roll {roll}" if roll else None, subject, qualifier]
+        if not name and not roll:
+            parts[-1] = "Identification pending"
+        labels[f"C{position:02d}"] = " · ".join(str(p) for p in parts if p)
+    counts = Counter(labels.values())
+    return {code: label if counts[label] == 1 else f"{label} · Copy {int(code[1:])}"
+            for code, label in labels.items()}
+
+
 def comparison_data(c, batch):
     bid = batch["id"]
     units = defaultdict(dict)
@@ -179,6 +228,7 @@ def comparison_data(c, batch):
                 "hasPdf": bool(ctx.get("pdf")),
                 "pages": len(ctx.get("pages", [])),
                 "key": ctx.get("source_label"),
+                "sourceSha": r["source_sha"] if tr["step"] == "rubric" else None,
                 "signature": signature(tr["step"], ctx),
                 "recordedRoll": r["detected_roll"]
                 if r["identity_state"] in ("confirmed", "matched")
@@ -217,14 +267,18 @@ def comparison_data(c, batch):
         if "questions" in unit:
             unit["questions"].setdefault(row["question"], "")
         unit["questionReviews"][row["question"]] = review_value(row)
+    copy_labels = report_copy_labels(c, bid, trials)
     for tr in trials:
         inputs = [(u["copies"], u.pop("signature")) for u in tr["units"]]
         tr["group"] = sha256(engine.encoded(inputs).encode()).hexdigest()[:12]
+        for u in tr["units"]:
+            u["copyLabel"] = " / ".join(copy_labels[code] for code in u["copies"])
     return {
         "batch": bid,
         "title": batch["title"],
         "steps": {s: v[0] for s, v in STEPS.items()},
         "criteria": criteria(c, bid),
+        "copyLabels": copy_labels,
         "teacherMarks": teacher_marks(c, bid),
         "trials": trials,
     }
@@ -243,7 +297,8 @@ def html_report(data=None, focus=None, assets=None):
     ).replace("<", "\\u003c")
     template = (HERE / "lab_comparison.html").read_text(encoding="utf-8")
     return template.replace(
-        "/* REPORT_SCRIPT */", (HERE / "lab_comparison.js").read_text(encoding="utf-8")
+        "/* REPORT_SCRIPT */", (HERE / "lab_responses.js").read_text(encoding="utf-8") + "\n" +
+        (HERE / "lab_comparison.js").read_text(encoding="utf-8")
     ).replace("<!-- REPORT_DATA -->", payload)
 
 

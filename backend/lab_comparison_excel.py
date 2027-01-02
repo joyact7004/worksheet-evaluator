@@ -33,7 +33,7 @@ def write_question_sheet(wb, units, head, edit, *, rubric):
         "Remarks",
         "Score / 5",
     ]
-    widths = [34, 12, 18, 50, 34, 45, 12]
+    widths = [34, 48, 18, 50, 34, 45, 12]
     if rubric:
         headers += ["Marking guidance", "Maximum marks", "Marks source", "Key page", "Question type", "Review reason"]
         widths += [65, 14, 16, 12, 20, 42]
@@ -50,7 +50,7 @@ def write_question_sheet(wb, units, head, edit, *, rubric):
                 for col, text in enumerate(
                     [
                         u["id"],
-                        ", ".join(u["copies"]),
+                        u["copyLabel"],
                         q,
                         excerpt,
                         items[q]["expected_answer"] if rubric else review.get("wrong_words", ""),
@@ -185,7 +185,7 @@ def add_comparison(wb, data, trial_id):
                 {True: "Yes", False: "No", None: ""}[u["answers"].get(k)]
                 for k in labels
             ]
-            ids = [u["id"], ", ".join(u["copies"])]
+            ids = [u["id"], u["copyLabel"]]
             base.write_row(i, 0, ids + values)
             answers.write_row(i, 0, ids)
             answers.write_row(i, 2, values, edit)
@@ -346,7 +346,7 @@ def add_comparison(wb, data, trial_id):
     per_copy = wb.add_worksheet("By worksheet")
     per_copy.freeze_panes(2, 1)
     per_copy.hide_gridlines(2)
-    per_copy.set_column(0, 0, 20)
+    per_copy.set_column(0, 0, 48)
     per_copy.write(1, 0, "Key" if t["step"] == "rubric" else "Worksheet", fmt)
     copies = list(
         dict.fromkeys(
@@ -355,7 +355,7 @@ def add_comparison(wb, data, trial_id):
     )
     positions = {copy: i for i, copy in enumerate(copies, 2)}
     for copy, pos in positions.items():
-        per_copy.write(pos, 0, copy)
+        per_copy.write(pos, 0, " / ".join(data["copyLabels"][code] for code in copy.split(", ")))
     for j, peer in enumerate(peers.values()):
         first = 1 + 3 * j
         per_copy.merge_range(
@@ -507,7 +507,7 @@ def add_comparison(wb, data, trial_id):
     head(metrics, 0, ["Worksheet or key", "Cost INR", "Seconds"], [26, 19, 19])
     for i, u in enumerate(units, 1):
         metrics.write(
-            i, 0, ("Key " + str(i)) if t["step"] == "rubric" else ", ".join(u["copies"])
+            i, 0, ("Key " + str(i)) if t["step"] == "rubric" else u["copyLabel"]
         )
         metrics.write(i, 1, u["cost"], money)
         metrics.write(i, 2, u["time"], sec)

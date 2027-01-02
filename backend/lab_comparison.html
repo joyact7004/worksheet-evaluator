@@ -107,6 +107,25 @@ a {color:var(--blue)}
 .rubricDecision dt {font-size:12px;font-weight:650;color:var(--muted)}
 .rubricDecision dd {margin:0 0 5px;white-space:pre-wrap;overflow-wrap:anywhere}
 .rubricFlag {color:#814410;background:#fff3de;padding:5px 8px;border-radius:4px}
+.reportModes {display:flex;gap:4px;flex-wrap:wrap;margin:12px 0}
+.reportModes button[aria-pressed=true] {background:var(--navy);color:white}
+#screen[data-mode=responses] .benchmarkOnly,
+#screen[data-mode=responses] > .card:not(#stepCard):not(#responsePanel) {display:none}
+.responseControls {display:flex;gap:12px;align-items:end;flex-wrap:wrap}
+.responseControls label {min-width:0;max-width:100%}
+.responseGrid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:13px;margin-top:14px;align-items:start}
+.responseCard {min-width:0;padding:14px 16px;border:1px solid var(--line);border-top:4px solid var(--model-color);border-radius:8px}
+.responseCard h3 {margin:0;color:var(--navy)}
+.responseCard dl {margin:10px 0 0}
+.responseCard dt {margin-top:7px;font-size:12px;color:var(--muted);font-weight:650}
+.responseCard dd {margin:1px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.responseCard .hint,.responseCard .out {margin:6px 0}
+.responseCard select {max-width:100%}
+.responseQuestion {margin:18px 0 8px}
+.namedBar {margin:9px 0;break-inside:avoid}
+.barLabel {display:flex;align-items:baseline;justify-content:space-between;gap:12px;font-size:13px}
+.barLabel span {overflow-wrap:anywhere}.barLabel b {white-space:nowrap}
+@media print {.responseGrid {display:block;columns:2}.responseCard {break-inside:avoid;margin-bottom:8px}.responseCard dd {font-size:11px}.responseQuestion {break-after:avoid}}
 .gradeMarks {font-variant-numeric:tabular-nums;margin-top:10px}
 .gradeMarks th,.gradeMarks td {vertical-align:top;text-align:right}
 .gradeMarks th:first-child,.gradeMarks td:first-child {text-align:left}
@@ -148,7 +167,9 @@ a {color:var(--blue)}
 </style></head><body><main><header><small>Worksheet Lab / Benchmark report</small><h1 id="title">Model comparison</h1><p id="subtitle"></p></header><div id="msg" class="notice" role="status" aria-live="polite"></div>
 <div id="screen"><div class="tools"><a class="button" href="/lab?view=batch" id="back">Back to Lab</a><button id="save" class="primary">Save accuracy to Lab</button><button id="refresh">Refresh runs</button><button id="snapshot">Download reviewed HTML</button><button id="import">Import reviewed HTML</button><input id="importFile" type="file" accept=".html,text/html" hidden><button id="pdf">Print / Save PDF</button><select id="printScope" aria-label="Print scope"><option value="step">This step</option><option value="all">All steps</option></select></div>
 <nav id="tabs" class="tabs" aria-label="Evaluation steps"></nav>
-<section class="card"><div class="barhead"><h2 id="stepTitle"></h2><span id="scopeHint" class="pill"></span></div><div class="picks" id="selectors"></div><div class="compare"><div><h3>Cost vs time</h3><div id="scatter"></div></div><div><h3>Manual accuracy</h3><div id="accuracy"></div></div></div><p class="hint" id="plotHint"></p></section>
+<div class="reportModes" role="group" aria-label="Report view"><button id="benchmarkMode" aria-pressed="true">Benchmark overview</button><button id="responseMode" aria-pressed="false">Compare model responses</button></div>
+<section class="card" id="stepCard"><div class="barhead"><h2 id="stepTitle"></h2><span id="scopeHint" class="pill"></span></div><div class="picks" id="selectors"></div><div class="compare benchmarkOnly"><div><h3>Cost vs time</h3><div id="scatter"></div></div><div><h3>Manual accuracy</h3><div id="accuracy"></div></div></div><p class="hint benchmarkOnly" id="plotHint"></p></section>
+<section class="card" id="responsePanel" hidden><h2>Compare model responses</h2><div id="responseControls" class="picks responseControls"></div><p id="responseContext" class="hint"></p><div id="responseCards" class="responseGrid"></div></section>
 <section class="card"><details id="matrixPanel"><summary>Compare accuracy by worksheet or key</summary><div class="scroll" id="matrix"></div></details></section>
 <section class="card" id="marksPanel" hidden><details><summary>Compare marks by question</summary><div class="scroll" id="questionMarks"></div></details></section>
 <section class="card"><div class="barhead"><h2 id="runTitle">Run detail</h2><div class="tools"><span id="runDate" class="hint"></span><button id="runDownload">Download run &amp; Excel</button><a id="sourceFile" class="button" href="evidence.html" hidden>Open source evidence</a></div></div><div id="bars" class="duo"></div></section>

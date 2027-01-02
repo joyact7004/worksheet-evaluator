@@ -109,7 +109,8 @@ def export_run(batch,trial,rows,storage,review=None,*,comparison):
         for ix,(aid,items) in enumerate(groups.items(),1):
             r=items[0];ctx=json.loads(r["input_json"]);out=json.loads(r["output_json"] or "null")
             usage=json.loads(r["usage_json"] or "null") or {}
-            copies=", ".join(f"C{x['position']:02d}" for x in items)
+            codes=[f"C{x['position']:02d}" for x in items]
+            copies=" / ".join(comparison["copyLabels"][code] for code in codes)
             cost=rubric_metrics.benchmark_inr({"provider":r["provider"],"usage":usage,"fx":r["fx"]})
             if cost is not None: known_cost.append(cost)
             if r["elapsed"] is not None: durations.append(r["elapsed"])
@@ -132,12 +133,12 @@ def export_run(batch,trial,rows,storage,review=None,*,comparison):
                     for start in range(0,len(v) or 1,30000):
                         evidence.write_row(erow,0,[aid,copies,artifact,k]);evidence.write_string(erow,4,v[start:start+30000],wrap)
                         evidence.set_row(erow,min(180,18*(1+len(v[start:start+30000])//95+v[start:start+30000].count("\n"))));erow+=1
-            refs=[];asset_paths[copies]=[]
+            refs=[];paths=asset_paths[tuple(codes)]=[]
             for j,key in enumerate(ctx.get("pages",[]),1):
                 path=f"inputs/{aid}-p{j}.jpg"
                 try:
                     archive.writestr(path,engine.image_bytes(engine.read_object(storage,key),crop=trial["stage"]=="identify"))
-                    asset_paths[copies].append(path)
+                    paths.append(path)
                     refs.append(f'<a href="{path}"><img src="{path}" alt="Input page {j}"></a>')
                 except Exception:
                     refs.append(f"<p>Input page {j} could not be included in this export.</p>")
@@ -145,7 +146,7 @@ def export_run(batch,trial,rows,storage,review=None,*,comparison):
                 try:
                     pdf=engine.read_object(storage,ctx["pdf"])
                     if engine.sha(pdf)!=ctx["source_sha"]:raise ValueError("Key changed")
-                    path=f"inputs/{aid}.pdf";archive.writestr(path,pdf);asset_paths[copies].append(path);refs.append(f'<a href="{path}">Open original answer key PDF</a>')
+                    path=f"inputs/{aid}.pdf";archive.writestr(path,pdf);paths.append(path);refs.append(f'<a href="{path}">Open original answer key PDF</a>')
                 except Exception:
                     refs.append("<p>The original answer key could not be included in this export.</p>")
             for label,fields_ in artifacts:
@@ -155,7 +156,7 @@ def export_run(batch,trial,rows,storage,review=None,*,comparison):
             if r["provider"]=="Desktop Codex":
                 amount += " (estimate at " + escape(usage["price_model"]) + " rates, including retries)"
             elapsed="Unavailable" if r["elapsed"] is None else f'{r["elapsed"]:.2f} s'
-            sections.append(f'<section id="{escape(aid)}"><h2>{copies} · {escape(r["student"]) if len(items)==1 else "Shared key"}</h2>'
+            sections.append(f'<section id="{escape(aid)}"><h2>{escape(copies)}</h2>'
                 f'<p>{escape(aid)} · {escape(r["status"])} · {amount} · {elapsed}</p><div class="grid">'
                 f'<div><h3>Inputs</h3>{"".join(refs)}{render_fields(artifacts[0][1])}</div>'
                 f'<div><h3>Response</h3>{render_fields(fields)}</div></div></section>')
@@ -196,7 +197,7 @@ def export_run(batch,trial,rows,storage,review=None,*,comparison):
         from .lab_comparison_excel import add_comparison
         archive.writestr("evidence.html",report)
         active=next(t for t in comparison["trials"] if t["id"]==trial["id"])
-        assets={u["id"]:asset_paths.get(", ".join(u["copies"]),[]) for t in comparison["trials"]
+        assets={u["id"]:asset_paths.get(tuple(u["copies"]),[]) for t in comparison["trials"]
                 if t["step"]==active["step"] and t["group"]==active["group"] for u in t["units"]}
         archive.writestr("report.html",html_report(comparison,trial["id"],assets))
         add_comparison(wb,comparison,trial["id"])

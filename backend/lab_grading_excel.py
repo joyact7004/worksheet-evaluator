@@ -47,14 +47,14 @@ def grading_sheets(wb, peers, saved, head, editable):
     base = wb.add_worksheet("Teacher base")
     base.hide()
     headers = ["Copy ID", "Worksheet", "Question", "Maximum", "Teacher mark"]
-    head(teacher, 0, headers, [35, 16, 18, 13, 18])
+    head(teacher, 0, headers, [35, 48, 18, 13, 18])
     teacher.set_column(0, 0, 35, None, {"hidden": True})
     teacher.freeze_panes(1, 2)
     base.write_row(0, 0, headers)
     detail = wb.add_worksheet("Question marks")
     head(detail, 0, ["Copy", "Question", "Model", "Awarded", "Maximum", "Student answer", "Expected answer",
                      "Reason", "Review reason", "Teacher", "AI − teacher", "Absolute difference", "Compared maximum", "Agreement"],
-         [12, 16, 36, 12, 12, 55, 55, 55, 40, 12, 15, 16, 16, 14])
+         [48, 16, 36, 12, 12, 55, 55, 55, 40, 12, 15, 16, 16, 14])
     percent = wb.add_format({"num_format": "0.0%"})
     detail.freeze_panes(1, 2)
     marks = mark_index(saved)
@@ -64,7 +64,7 @@ def grading_sheets(wb, peers, saved, head, editable):
     for peer in peers:
         run = ranges[peer["id"]] = MarkRange(row + 1)
         for unit in peer["units"]:
-            copy = ", ".join(unit["copies"])
+            copy = unit["copyLabel"]
             member = unit["member"]
             group = ranges[peer["id"], member] = MarkRange(row + 1)
             for item in (unit["output"] or {}).get("items", []):

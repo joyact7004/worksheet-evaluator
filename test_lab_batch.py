@@ -133,6 +133,33 @@ class BatchLabTests(unittest.TestCase):
             self.assertEqual(self.state()["revision"],0)
             provider.assert_not_called()
 
+    def test_report_labels_follow_reviewed_identity_and_preserve_copy_ids(self):
+        self.req("POST","/admin/school/students",{"class_id":self.fx.section["A"],"roll":"008","name":"Second student"})
+        self.create(2)
+        report = self.url + "/comparison"
+        def labels():
+            return self.req("GET",report)["copyLabels"]
+        self.assertIn("Identification pending",labels()["C01"])
+        def identify(roll):
+            result={"choices":[{"message":{"content":json.dumps({"roll":roll,"status":"readable"})}}],"usage":{"cost":0}}
+            with patch("backend.lab_engine.call_openrouter",return_value=result):
+                trial=self.start("identify",next(iter(MODELS)))
+                self.drain()
+            return self.req("GET",trial)["results"]
+        first=identify("007")
+        self.assertIn("Unreviewed",labels()["C01"])
+        second=identify("008")
+        self.assertIn("Identification pending",labels()["C01"])
+        self.carry("identify",{r["member_id"]:r["id"] for r in [first[0],second[1]]})
+        self.assertEqual(labels(),{"C01":"Student A · Roll 007 · Science","C02":"Second student · Roll 008 · Science"})
+        unit=self.req("GET",report)["trials"][0]["units"][1]
+        self.assertEqual(unit["copies"],["C02"])
+        self.assertEqual(unit["copyLabel"],labels()["C02"])
+        self.req("POST","/admin/school/copies/"+self.ids[0]+"/confirm",{"roll":"008"})
+        confirmed=labels()
+        self.assertTrue(all("Second student · Roll 008" in name for name in confirmed.values()))
+        self.assertNotEqual(confirmed["C01"],confirmed["C02"])
+
     def test_desktop_report_import_is_scoped_idempotent_and_exports_marks(self):
         self.create(2)
         state=self.state()
@@ -227,7 +254,8 @@ class BatchLabTests(unittest.TestCase):
             score_rows = {r[1]:r for r in list(calc["Model comparison"].values)[4:6]}
             self.assertEqual(score_rows[second][5], 1)
             self.assertEqual(score_rows[first][8], .5)
-            question_rows = [r for r in list(calc["Question marks"].values)[1:] if r[0] == "C01" and "grader-a" in r[2]]
+            first_label = self.req("GET", self.url+"/comparison")["copyLabels"]["C01"]
+            question_rows = [r for r in list(calc["Question marks"].values)[1:] if r[0] == first_label and "grader-a" in r[2]]
             self.assertEqual([r[10] for r in question_rows], [1, -1])
         wb = load_workbook(BytesIO(raw))
         sheet = wb["Teacher marks"]

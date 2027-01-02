@@ -15,6 +15,8 @@ const preferred = new Map(),
   addedQuestions = new Map(),
   changes = new Map(),
   urls = new Set();
+let responseMode = query.get('view')==='responses' || payload.responseView?.active === true;
+const responseSelections = {...payload.responseView?.selections};
 const el = (tag, text, cls) => {
   const e = document.createElement(tag);
   if (text != null) e.textContent = text;
@@ -177,7 +179,7 @@ function view(s) {
   render();
 }
 function labelUnit(t, u, i) {
-  return t.step === 'rubric' ? 'Key ' + (i + 1) : u.copies.join(', ');
+  return t.step === 'rubric' ? 'Key ' + (i + 1) : copyNames(u.copies);
 }
 function button(text, fn, cls) {
   const b = el('button', text, cls);
@@ -337,7 +339,15 @@ function bars(t, k) {
     m = measure(t, k);
   panel.append(el('h3', (isCost ? 'Cost' : 'Time') + ' per ' + (t.step === 'rubric' ? 'key' : 'worksheet')));
   const max = scaleMax(Math.max(0, ...t.units.map((u) => u[k] || 0)));
-  for (let start = 0; start < t.units.length; start += 12) {
+  if (t.step!=='rubric' && data.copyLabels) {
+    for (const u of t.units) {
+      const row=el('div',null,'namedBar'), label=el('div',null,'barLabel'), track=el('div',null,'track'), fill=el('span',null,'fill');
+      label.append(el('span',copyNames(u.copies)),el('b',format(u[k])));
+      fill.style.width=(max && u[k]!=null ? 100*u[k]/max : 0)+'%';
+      fill.style.background=isCost ? '#c65b25' : '#3478b6';
+      track.append(fill);row.append(label,track);panel.append(row);
+    }
+  } else for (let start = 0; start < t.units.length; start += 12) {
     const units = t.units.slice(start, start + 12),
       w = 550,
       h = 170,
@@ -569,7 +579,7 @@ function table(t, print = false) {
     col.append(el('span', valueText(t, u)));
     if (u.calls != null) col.append(el('p',[u.calls+' model calls', u.tokens==null?'Usage incomplete':u.tokens.toLocaleString('en-IN')+' tokens', money(u.cost)+' estimated', seconds(u.time)].join(' · '),'hint'));
     if (t.step === 'rubric') {
-      col.append(el('p', u.output?.worksheet_title || u.key || tag, 'questionSummary'), el('small', u.copies.join(', ')));
+      col.append(el('p', u.output?.worksheet_title || u.key || tag, 'questionSummary'), el('small', copyNames(u.copies)));
       if (u.output?.max_score != null) col.append(el('p', u.output.max_score + ' total marks · ' + u.output.marking_basis, 'hint'));
       if (u.output?.marking_notes) col.append(el('p', u.output.marking_notes, 'out'));
     }
@@ -725,7 +735,7 @@ function matrix(ts, print = false) {
   const copies = [...new Set(ts.flatMap(t => t.units.map(u => u.copies.join(', '))))];
   copies.forEach((copy, i) => {
     const row = body.insertRow();
-    row.insertCell().textContent = ts[0].step === 'rubric' ? 'Key · ' + copy : copy;
+    row.insertCell().textContent = (ts[0].step === 'rubric' ? 'Key · ' : '') + copyNames(copy.split(', '));
     for (const t of ts) {
       const target = t.units.find(u => u.copies.join(', ') === copy), cell = row.insertCell();
       if (!target) { cell.textContent = '—'; continue; }
@@ -757,7 +767,7 @@ function marksTable(trials) {
   const rows = new Map(), table = el('table'), head = table.createTHead().insertRow();
   for (const name of ['Copy', 'Question', 'Max', 'Teacher', ...trials.map(t => t.name)]) head.append(el('th', name));
   for (const t of trials) for (const u of t.units) for (const q of u.output?.items || []) {
-    const copy = u.copies.join(', '), id = q.question_id, key = teacherKey(u.member,id,q.max_marks);
+    const copy = copyNames(u.copies), id = q.question_id, key = teacherKey(u.member,id,q.max_marks);
     if (!rows.has(key)) rows.set(key, {copy, id, maximum:q.max_marks, teacher:teacherMark(u.member,q), marks:new Map()});
     rows.get(key).marks.set(t.id, q.awarded_marks);
   }
@@ -777,6 +787,10 @@ function refreshCharts(ts) {
 }
 function render() {
   revoke();
+  $('screen').dataset.mode=responseMode?'responses':'benchmark';
+  $('benchmarkMode').setAttribute('aria-pressed',String(!responseMode));
+  $('responseMode').setAttribute('aria-pressed',String(responseMode));
+  $('responsePanel').hidden=!responseMode;
   $('tabs').replaceChildren(
     ...Object.entries(data.steps).map(([s, name]) => {
       const b = button(name, () => view(s));
@@ -819,7 +833,7 @@ function render() {
         },
       ),
     );
-  if (t) {
+  if (t && !responseMode) {
     sels.append(
       select(
         'Model',
@@ -846,6 +860,7 @@ function render() {
       ),
     );
   }
+  if (responseMode) {renderResponses(ts);return;}
   refreshCharts(ts);
   $('plotHint').textContent =
     (groups.length > 1 ? 'Filter by input set for a like-for-like comparison. ' : '') +
@@ -864,13 +879,22 @@ function render() {
       : gradeRule;
 }
 function start(focus) {
-  group = '';
+  group = payload.responseView?.group || '';
   const t = data.trials.find((t) => t.id === focus) || data.trials.at(-1);
   if (t) choose(t);
   else step = 'identify';
   if (!focus && online && Object.hasOwn(data.steps, query.get('step'))) view(query.get('step'));
   else render();
 }
+function setReportMode(value) {
+  responseMode=value;
+  const scope=$('printScope');
+  scope.querySelector('[value="selection"]')?.remove();
+  if (value) {scope.add(new Option('Current comparison','selection'),0);scope.value='selection';}
+  render();
+}
+$('benchmarkMode').onclick=()=>setReportMode(false);
+$('responseMode').onclick=()=>setReportMode(true);
 $('runDownload').onclick = guard(async () => {
   const t = data.trials.find((v) => v.id === current),
     token = sessionStorage.getItem('alc.lab.token');
@@ -888,7 +912,8 @@ $('runDownload').onclick = guard(async () => {
 function snapshot() {
   const clone = template.cloneNode(true),
     p = clone.querySelector('#report-payload');
-  p.textContent = JSON.stringify({ ...payload, packaged:false, data, focus: current, edits: [...changes.values()] }).replace(
+  p.textContent = JSON.stringify({ ...payload, packaged:false, data, focus: current, edits: [...changes.values()],
+    responseView:{active:responseMode,group,selections:responseSelections,preferred:[...preferred]} }).replace(
     /</g,
     '\\u003c',
   );
@@ -970,6 +995,7 @@ function preparePrint() {
   if (!data) return;
   const area = $('printArea');
   area.replaceChildren();
+  if (responseMode) {printResponses(area,$('printScope').value);return;}
   for (const s of $('printScope').value === 'all' ? Object.keys(data.steps) : [step])
     for (const g of (s === step && group ? [group] : (cohorts(s).length ? [''] : []))) {
       const ts = runs(s, g),
@@ -1025,6 +1051,10 @@ window.addEventListener('beforeunload', (e) => {
 });
 guard(async () => {
   loadReport(payload.data || (await request(endpoint)));
+  for (const [key,value] of payload.responseView?.preferred || []) preferred.set(key,value);
+  if (responseMode) {
+    const scope=$('printScope');scope.add(new Option('Current comparison','selection'),0);scope.value='selection';
+  }
   for (const c of payload.edits || []) {
     if ('member' in c) changes.set(teacherKey(c.member,c.question,c.maximum),c);
     else if ('question' in c) {
