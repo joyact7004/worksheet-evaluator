@@ -404,6 +404,53 @@ class SchoolTests(unittest.TestCase):
                     revision += 2
             self.assertEqual(provider.call_count, len(menu["models"]))
 
+    def test_printed_true_false_marks_survive_generation_publication_and_grading(self):
+        from PIL import ImageDraw
+        from grade_worksheet import validate_key, validate_scores
+
+        scan = Image.new("RGB", (640, 180), "white")
+        ImageDraw.Draw(scan).multiline_text((12, 12),
+            "1. True or false? A square has four sides. [0.5 marks] True\n"
+            "2. True or false? All rectangles are squares. [2 marks] False\n"
+            "3. State true or false and correct the statement. [2 marks]\n"
+            "   A triangle has four sides. False (1); a triangle has three sides (1).", fill="black")
+        pdf = BytesIO()
+        scan.save(pdf, "PDF")
+        self.req("POST", self.base+"/pdf", {"revision": 0, "data": base64.b64encode(pdf.getvalue()).decode()})
+        base = self.fixture.key["items"][0]
+        key = {**self.fixture.key, "max_score": 4.5, "items": [
+            {**base, "question_id":"1", "max_marks":0.5, "expected_answer":"True", "scoring_guidance":"0.5 for True"},
+            {**base, "question_id":"2", "max_marks":2, "scoring_guidance":"2 for False"},
+            {**base, "question_id":"3", "question_type":"true_false_with_components", "max_marks":2,
+             "expected_answer":"False; three sides", "scoring_guidance":"1 for False, 1 for three sides"}]}
+        reply = {"choices":[{"message":{"content":json.dumps(key)}}]}
+        with patch("backend.lab_engine.call_openrouter", return_value=reply) as provider:
+            self.req("POST", self.base+"/parse", {"revision":1})
+        _, prompt, pages = provider.call_args.args
+        self.assertIn("printed maximum", prompt)
+        self.assertEqual(len(pages), 1)
+        draft = self.req("GET", self.base)
+        self.assertEqual(draft["rubric"], key)
+        self.req("POST", self.base+"/publish", {"revision":draft["revision"]})
+        validate_key(key, 1)
+        result = {**AI, "score":3.5, "max_score":4.5, "items":[
+            {**AI["items"][0], "question_id":item["question_id"], "max_marks":item["max_marks"], "awarded_marks":mark}
+            for item, mark in zip(key["items"], [0.5, 2, 1])]}
+        def check_both(grade):
+            lab_engine.parse_output("grade", json.dumps(grade), {"rubric": key})
+            validate_scores(grade, key)
+        check_both(result)
+        for mark in (0, 1):
+            changed = {**result, "score":1.5+mark, "items":[result["items"][0],
+                       {**result["items"][1], "awarded_marks":mark}, result["items"][2]]}
+            if mark == 0:
+                check_both(changed)
+            else:
+                with self.assertRaisesRegex(ValueError, "0 or 2"):
+                    lab_engine.parse_output("grade", json.dumps(changed), {"rubric": key})
+                with self.assertRaisesRegex(ValueError, "0 or 2"):
+                    validate_scores(changed, key)
+
     def test_teacher_metering_survives_edits_reuse_and_export(self):
         from backend.rubric_metrics import setup_section
         self.publish()

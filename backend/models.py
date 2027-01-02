@@ -201,7 +201,7 @@ class FailureRequest(LeaseRequest):
 class KeyItem(StrictModel):
     question_id: str = Field(min_length=1)
     question_summary: str
-    question_type: Literal["mcq", "fill_blank", "matching", "true_false", "diagram", "assertion_reason",
+    question_type: Literal["mcq", "fill_blank", "matching", "true_false", "true_false_with_components", "diagram", "assertion_reason",
                            "short_answer", "case_based", "long_answer", "other"]
     max_marks: float = Field(gt=0)
     expected_answer: str
@@ -213,8 +213,6 @@ class KeyItem(StrictModel):
 
     @model_validator(mode="after")
     def check_item(self):
-        if self.question_type == "true_false" and self.max_marks != 1:
-            raise ValueError("True/False items must be worth one mark")
         if self.marks_source == "provisional" and not self.review_required:
             raise ValueError("Provisional marks require review")
         if self.review_required and not self.review_reason.strip():
@@ -297,8 +295,8 @@ class Evaluation(StrictModel):
             key_item = key_items[item.question_id]
             if item.max_marks != key_item.max_marks:
                 raise ValueError(f"Maximum differs for {item.question_id}")
-            if key_item.question_type == "true_false" and item.awarded_marks not in (0, 1):
-                raise ValueError("True/False scores must be 0 or 1")
+            if key_item.question_type == "true_false" and item.awarded_marks not in (0, key_item.max_marks):
+                raise ValueError(f"Question {item.question_id}: award 0 or {key_item.max_marks:g} for the True/False choice")
             if key_item.review_required and not item.review_required:
                 raise ValueError(f"Key review flag missing for {item.question_id}")
 

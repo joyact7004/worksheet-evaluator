@@ -14,7 +14,7 @@
         "properties": {
           "question_id": {"type": "string"},
           "question_summary": {"type": "string"},
-          "question_type": {"type": "string", "enum": ["mcq", "fill_blank", "matching", "true_false", "diagram", "assertion_reason", "short_answer", "case_based", "long_answer", "other"]},
+          "question_type": {"type": "string", "enum": ["mcq", "fill_blank", "matching", "true_false", "true_false_with_components", "diagram", "assertion_reason", "short_answer", "case_based", "long_answer", "other"]},
           "max_marks": {"type": "number", "minimum": 0},
           "expected_answer": {"type": "string"},
           "scoring_guidance": {"type": "string"},

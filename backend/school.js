@@ -222,10 +222,12 @@ function rubricEditor(t){
       let f;
       if(key==="review_required"){f=input("","checkbox");f.checked=item[key];}
       else if(key==="question_type"||key==="marks_source"){
-        const entries=key==="marks_source"?["specified","provisional"]:["mcq","fill_blank","matching","true_false","diagram","assertion_reason","short_answer","case_based","long_answer","other"];
-        f=dropdown(entries.map(v=>[v,v]),"Choose",item[key]);
+        const entries=key==="marks_source"?["specified","provisional"]:["mcq","fill_blank","matching","true_false","true_false_with_components","diagram","assertion_reason","short_answer","case_based","long_answer","other"];
+        const typeNames={true_false:"True/False · single choice",true_false_with_components:"True/False · combined item"};
+        f=dropdown(entries.map(v=>[v,typeNames[v]||v]),"Choose",item[key]);
       }else if(["expected_answer","question_summary","scoring_guidance","review_reason"].includes(key)){f=el("textarea");f.value=item[key];}
       else f=input(item[key],["max_marks","source_page"].includes(key)?"number":"text");
+      if(key==="max_marks") f.step="any";
       form.append(field(title,f));controls[key]=f;
     }
     form.append(btn("Remove question",()=>{d.remove();}));

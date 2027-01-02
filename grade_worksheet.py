@@ -132,8 +132,6 @@ def validate_key(key, page_count):
     for item in items:
         if not math.isfinite(item["max_marks"]) or item["max_marks"] <= 0:
             raise ValueError(f"Invalid maximum for {item['question_id']}.")
-        if item["question_type"] == "true_false" and item["max_marks"] != 1:
-            raise ValueError(f"True/False item {item['question_id']} must be worth one mark.")
         if not 1 <= item["source_page"] <= page_count:
             raise ValueError(f"Invalid source page for {item['question_id']}.")
         if item["marks_source"] == "provisional" and not item["review_required"]:
@@ -209,10 +207,8 @@ def validate_scores(evaluation, normalized_key=None):
             key_item = key_items[item["question_id"]]
             if item["max_marks"] != key_item["max_marks"]:
                 raise ValueError(f"Evaluation changed the key maximum for {item['question_id']}.")
-            if key_item["question_type"] == "true_false" and (
-                item["max_marks"] != 1 or item["awarded_marks"] not in (0, 1)
-            ):
-                raise ValueError(f"True/False item {item['question_id']} must have a binary score of 0 or 1.")
+            if key_item["question_type"] == "true_false" and item["awarded_marks"] not in (0, key_item["max_marks"]):
+                raise ValueError(f"True/False item {item['question_id']} requires a binary score of 0 or {key_item['max_marks']:g}.")
             if key_item["review_required"] and not item["review_required"]:
                 raise ValueError(f"Evaluation lost the key review flag for {item['question_id']}.")
 

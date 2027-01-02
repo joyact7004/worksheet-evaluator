@@ -68,7 +68,7 @@ Initialize the selected database before starting the API. `backend/schema.sql` d
 3. Local runner registers the normalized key once and commits a validated, immutable evaluation against its lease. A missing key or exhausted attempt is recorded through the failure API.
 4. A teacher assigned to the class reviews the evaluation, edits final marks/remarks if needed, and approves it. Approval requires acknowledgement of flagged answers.
 5. Student report access becomes available only after approval. Editing an approved evaluation returns it to pending review.
-6. Saved teacher guidance from approved, current reviews is retrieved during batch preflight for the matching class and parsed key. The API freezes a snapshot per batch/class/key, records its hash and links each committed evaluation to the snapshot and grader version. Only the grading pass receives these notes; mandatory key flags and the binary True/False policy still apply.
+6. Saved teacher guidance from approved, current reviews is retrieved during batch preflight for the matching class and parsed key. The API freezes a snapshot per batch/class/key, records its hash and links each committed evaluation to the snapshot and grader version. The grading pass applies these notes within the key's mark allocations and mandatory review flags. A single True/False choice earns zero or its printed maximum. A combined item follows the rubric for its required components.
 
 ## Desktop batch adapter and complete demo
 

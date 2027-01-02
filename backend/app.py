@@ -1254,8 +1254,8 @@ def create_app(settings=None):
         for qid, mark in marks.items():
             if mark > items[qid]["max_marks"]:
                 raise HTTPException(422, f"Question {qid}: marks exceed maximum")
-            if qid in true_false and mark not in (0, 1):
-                raise HTTPException(422, f"Question {qid}: True/False marks must be 0 or 1")
+            if qid in true_false and mark not in (0, items[qid]["max_marks"]):
+                raise HTTPException(422, f"Question {qid}: award 0 or {items[qid]['max_marks']:g} for the True/False choice")
         reason = body.reason.strip()
         if not reason:
             raise HTTPException(422, "Enter a reason for changes")

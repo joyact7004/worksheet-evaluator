@@ -173,7 +173,7 @@
       field('.mark-label').textContent = `Final marks (out of ${format(item.max_marks)})`;
       const binary = detail.question_types[id] === 'true_false';
       const mark = document.createElement(binary ? 'select' : 'input');
-      if (binary) mark.append(new Option('0', '0'), new Option('1', '1'));
+      if (binary) mark.append(new Option('0', '0'), new Option(String(item.max_marks), String(item.max_marks)));
       else Object.assign(mark, {type: 'number', min: '0', max: String(item.max_marks), step: 'any', required: true});
       mark.value = String(detail.final_question_marks?.[id] ?? item.awarded_marks);
       field('.mark-control').append(mark);
