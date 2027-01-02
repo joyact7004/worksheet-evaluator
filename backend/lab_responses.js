@@ -43,6 +43,36 @@ function responseFacts(card, pairs) {
   }
   card.append(dl);
 }
+function inlineQuestionScore(t, u, id, print) {
+  const review = questionReview(t,u,id);
+  if (print) return el('p',review?.score == null ? 'Unscored' : 'Reviewer score · '+review.score+' / 5','hint');
+  const choices = [['','Unscored'], ...[0,1,2,3,4,5].map(score=>[String(score),score+' / 5'])];
+  const field = select('Reviewer score',choices,String(review?.score ?? ''),v=>{
+    const latest = questionReview(t,u,id);
+    editQuestion(t,u,id,{wrong_words:'',remarks:'',...latest,score:v==='' ? null : Number(v)});
+  });
+  field.querySelector('select').setAttribute('aria-label',t.name+' · '+id+' · Reviewer score');
+  field.querySelector('select').disabled=saving;
+  return field;
+}
+
+function sharedTeacherFields(unit, question, redraw) {
+  const scales = new Map();
+  for (const u of unit.byModel.values()) {
+    if (u.status !== 'done') continue;
+    for (const item of u.output?.items || []) {
+      if (responseQuestionId(item.question_id)===question) scales.set(item.max_marks,{member:u.member,item});
+    }
+  }
+  const fields = [];
+  for (const [maximum,{member,item}] of [...scales].sort(([a],[b])=>a-b)) {
+    const label = 'Teacher mark out of '+maximum;
+    const field = el('label',label,'sharedTeacherMark');
+    field.append(teacherMarkInput(member,item,label,redraw,true));
+    fields.push(field);
+  }
+  return fields;
+}
 function modelResponseCard(t, unit, question, print) {
   const u=unit.byModel.get(t.id), card=el('article',null,'responseCard');
   card.style.setProperty('--model-color',t.color);
@@ -68,30 +98,53 @@ function modelResponseCard(t, unit, question, print) {
       ['Subject',h.subject],['Test',o.test || h.worksheet_title],['Identification',o.identity_state],['Reason',o.reason]]);
     const full=el(print?'div':'details');
     if (!print) full.append(el('summary','Full identification response'));
-    full.append(el('div',flatten(o),'out'));card.append(full);return card;
+    full.append(el('div',flatten(o),'out'));card.append(full);
+    const criterion = data.criteria.identify[0], value = answer(t,u,criterion);
+    if (print) card.append(el('p',criterion+' · '+(value==null ? 'Unscored' : value ? 'Yes' : 'No'),'hint'));
+    else {
+      const field = select(criterion,[['','Unscored'],['yes','Yes'],['no','No']],value==null?'':value?'yes':'no',v=>{
+        rating(t,u,criterion,v==='' ? null : v==='yes');
+        $('refresh').disabled=changes.size>0 || saving;
+      });
+      field.querySelector('select').disabled=saving;
+      card.append(field);
+    }
+    return card;
   }
   if (!question) {
     card.append(el('div',flatten(u.output),'out'));
     return card;
   }
   if (t.step==='transcribe') {
-    const matches=Object.entries(u.questions || {}).filter(([id,v])=>responseQuestionId(id)===question && v.trim());
-    if (!matches.length) card.append(el('p','No aligned excerpt. Select Full response to inspect the original transcript.','hint'));
-    for (const [,v] of matches) card.append(el('div',v,'out'));
+    const matches=Object.entries(u.questions || {}).filter(([id])=>responseQuestionId(id)===question);
+    if (!matches.some(([,v])=>v.trim())) card.append(el('p','No aligned excerpt. Select Full response to inspect the original transcript.','hint'));
+    for (const [id,v] of matches) {
+      if (v.trim()) card.append(el('div',v,'out'));
+      card.append(inlineQuestionScore(t,u,id,print));
+    }
     return card;
   }
   const items=(u.output.items || []).filter(q=>responseQuestionId(q.question_id)===question);
   if (!items.length) card.append(el('p','Question absent from this response.','hint'));
   for (const q of items) {
-    if (t.step==='rubric') rubricDecision(card,q);
+    if (t.step==='rubric') {
+      rubricDecision(card,q);
+      card.append(inlineQuestionScore(t,u,q.question_id,print));
+    }
     else {
       const teacher=teacherMark(u.member,q);
       const rubricItem=u.reference?.rubric?.items?.find(v=>v.question_id===q.question_id);
       if (rubricItem?.question_summary) card.append(el('p',rubricItem.question_summary,'hint'));
-      card.append(el('p',q.awarded_marks+' / '+q.max_marks+' marks','questionSummary'));
+      const metrics=el('dl',null,'responseMarkMetrics');
+      for (const [label,value] of [['AI mark',q.awarded_marks+' / '+q.max_marks],['Teacher mark',teacher ?? '—'],
+        ['AI − teacher',signedDifference(q.awarded_marks,teacher)],['Question accuracy',questionAccuracy(q,teacher)]]) {
+        const metric=el('div');
+        metric.append(el('dt',label),el('dd',value));
+        metrics.append(metric);
+      }
+      card.append(metrics);
       responseFacts(card,[['Student answer',q.student_answer || 'No answer recorded'],['Expected answer',q.expected_answer],
-        ['Reason for marks',q.reason],['Evidence',q.evidence],['Teacher mark',teacher],
-        ['AI − teacher',teacher!=null ? signedDifference(q.awarded_marks,teacher) : null],
+        ['Reason for marks',q.reason],['Evidence',q.evidence],
         ['Review flag',q.review_required ? (q.review_reason || 'Flagged') : 'Clear']]);
     }
   }
@@ -114,17 +167,37 @@ function renderResponses(ts) {
   controls.append(select(step==='rubric'?'Answer key':'Worksheet',units.map(v=>[v.id,v.label]),unit.id,id=>{
     responseSelections[step]={unit:id,question:wanted};renderResponses(ts);
   }));
+  let hint='';
   if (step!=='identify') {
-    const go=q=>{responseSelections[step].question=q;renderResponses(ts);};
-    controls.append(select('Question',[...options.map(([id,label])=>[id,'Question '+label]),['','Full response']],wanted,go));
+    const stage=step;
+    const go=q=>{responseSelections[stage].question=q;renderResponses(runs(stage,group));};
     const index=options.findIndex(([id])=>id===wanted);
+    const last=index>=0 && index===options.length-1;
+    controls.append(select('Question',[...options.map(([id,label])=>[id,'Question '+label]),['','Full response']],wanted,go));
+    if (stage==='grade' && wanted) {
+      const fields=sharedTeacherFields(unit,wanted,()=>{
+        cards.replaceChildren(...responseGrid(ts,unit,wanted,false));
+        next.disabled=saving || (last && !online) || Boolean(controls.querySelector('.sharedTeacherMark input:invalid'));
+      });
+      controls.append(...fields);
+      if (fields.length>1) hint='Graders used different maxima. Each teacher mark applies to its own scale. ';
+      if (fields.length) hint+=online ? (last ? 'Save scores to finish this worksheet.' : 'Next question saves pending scores to the Lab.')
+        : 'Download reviewed HTML to keep your scores after closing this report.';
+    }
     const prev=button('Previous question',()=>go(options[index-1][0]));
-    const next=button('Next question',()=>go(options[index+1][0]));
-    prev.disabled=index<=0; next.disabled=index<0 || index>=options.length-1;
+    const next=button(last && online ? 'Save scores' : 'Next question',async()=>{
+      if (saving) return;
+      if (online && changes.size) await saveCells([...changes.values()],{advanceQuestion:true});
+      else if (last && online) note('All scores are saved to the Lab.');
+      const selected=responseSelections[stage];
+      if (!last && responseMode && step===stage && selected.unit===unit.id && selected.question===wanted)
+        go(options[index+1][0]);
+    });
+    prev.disabled=saving || index<=0; next.disabled=saving || index<0 || (last && !online);
     controls.append(prev,next);
   }
   $('responseContext').textContent=step==='rubric' ? 'Used by '+copyNames([...unit.copies]) :
-    (step==='identify' ? 'Each model’s identification for this worksheet.' : '');
+    (step==='identify' ? 'Each model’s identification for this worksheet.' : hint);
   cards.replaceChildren(...responseGrid(ts,unit,wanted,false));
 }
 function printResponses(area, scope) {

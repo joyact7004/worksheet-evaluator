@@ -113,6 +113,8 @@ a {color:var(--blue)}
 #screen[data-mode=responses] > .card:not(#stepCard):not(#responsePanel) {display:none}
 .responseControls {display:flex;gap:12px;align-items:end;flex-wrap:wrap}
 .responseControls label {min-width:0;max-width:100%}
+.sharedTeacherMark input {width:7em;padding:8px 10px;border:1px solid #84a6c4;border-radius:6px;background:#f0f7ff;color:var(--navy);font:inherit;font-variant-numeric:tabular-nums}
+.sharedTeacherMark input:focus-visible {outline:2px solid var(--blue)}
 .responseGrid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:13px;margin-top:14px;align-items:start}
 .responseCard {min-width:0;padding:14px 16px;border:1px solid var(--line);border-top:4px solid var(--model-color);border-radius:8px}
 .responseCard h3 {margin:0;color:var(--navy)}
@@ -121,6 +123,9 @@ a {color:var(--blue)}
 .responseCard dd {margin:1px 0;white-space:pre-wrap;overflow-wrap:anywhere}
 .responseCard .hint,.responseCard .out {margin:6px 0}
 .responseCard select {max-width:100%}
+.responseCard > label {display:grid;gap:4px;margin-top:12px;color:var(--muted);font-size:13px;font-weight:650}
+.responseCard .responseMarkMetrics {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;background:#edf4fb;border-radius:6px;padding:9px 12px}
+.responseMarkMetrics dt {margin:0}.responseMarkMetrics dd {color:var(--navy);font-size:17px;font-weight:700;font-variant-numeric:tabular-nums}
 .responseQuestion {margin:18px 0 8px}
 .namedBar {margin:9px 0;break-inside:avoid}
 .barLabel {display:flex;align-items:baseline;justify-content:space-between;gap:12px;font-size:13px}

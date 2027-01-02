@@ -68,9 +68,22 @@ const done = (t) => t.units.length > 0 && t.units.every((u) => !['running', 'que
 const usesQuestionScores = step => step === 'transcribe' || step === 'rubric';
 const teacherKey = (member, question, maximum) => JSON.stringify(['teacher',member,question,maximum]);
 let savedTeacherMarks = new Map();
+const alignedTeacherItems = new Map();
 function loadReport(report) {
   data = report;
   savedTeacherMarks = new Map((report.teacherMarks || []).map(r => [teacherKey(r.member,r.question,r.maximum), r.mark]));
+  alignedTeacherItems.clear();
+  for (const trial of report.trials) {
+    if (trial.step !== 'grade') continue;
+    for (const unit of trial.units) {
+      if (unit.status !== 'done') continue;
+      for (const item of unit.output?.items || []) {
+        const key = teacherKey(unit.member,responseQuestionId(item.question_id),item.max_marks);
+        if (!alignedTeacherItems.has(key)) alignedTeacherItems.set(key,new Map());
+        alignedTeacherItems.get(key).set(item.question_id,item);
+      }
+    }
+  }
 }
 function teacherMark(member, item) {
   const key = teacherKey(member,item.question_id,item.max_marks);
@@ -81,6 +94,47 @@ function signedDifference(ai, teacher) {
   if (teacher == null) return '—';
   const d = Number((ai-teacher).toFixed(6));
   return (d > 0 ? '+' : '') + d;
+}
+function questionAccuracy(item, teacher) {
+  return pct({p: teacher == null ? null : 1 - Math.abs(item.awarded_marks-teacher)/item.max_marks});
+}
+
+function teacherMarkInput(member, item, label, onUpdate, keepInvalid=false) {
+  // Keep the original output IDs for the save API and share equivalent IDs across runs.
+  const key = teacherKey(member,responseQuestionId(item.question_id),item.max_marks);
+  const items = [...(alignedTeacherItems.get(key)?.values() || [item])];
+  const marks = () => items.map(q => teacherMark(member,q));
+  const input = el('input');
+  Object.assign(input,{type:'number',min:'0',max:String(item.max_marks),step:'any',disabled:saving});
+  input.setAttribute('aria-label',label);
+  function display(values) {
+    const mixed = values.some(v => v !== values[0]);
+    input.value = mixed ? '' : values[0] ?? '';
+    input.placeholder = mixed ? 'Mixed' : '—';
+    input.title = mixed ? 'Previous reviews differ. Enter one mark to apply to these graders.' : label;
+  }
+  let original = marks();
+  display(original);
+  input.onfocus = () => {original = marks();};
+  input.oninput = () => {
+    const valid = input.validity.valid;
+    const value = input.value === '' ? null : input.valueAsNumber;
+    items.forEach((q,i) => {
+      const id = teacherKey(member,q.question_id,q.max_marks);
+      const previous = savedTeacherMarks.get(id) ?? null;
+      const next = valid ? value : original[i];
+      if (next === previous) changes.delete(id);
+      else changes.set(id,{member,question:q.question_id,maximum:q.max_marks,previous,value:next});
+    });
+    $('save').disabled = !changes.size || saving;
+    $('refresh').disabled = changes.size>0 || saving;
+    onUpdate();
+    if (!valid) note('Enter a teacher mark between 0 and '+item.max_marks+'.');
+    else note(online ? 'Teacher mark updated across graders. Save accuracy to Lab to keep it.' :
+      'Download reviewed HTML to keep your teacher marks.');
+  };
+  input.onblur = () => {if (!keepInvalid && !input.validity.valid) display(marks());};
+  return input;
 }
 function gradeAgreement(units) {
   let n=0, total=0, error=0, maximum=0, exact=0;
@@ -531,35 +585,17 @@ function gradeEditor(u, tag, print, first) {
     row.insertCell().textContent=q.max_marks;
     row.insertCell().textContent=q.awarded_marks;
     const cell=row.insertCell(), delta=row.insertCell(), agreement=row.insertCell();
-    function showDifference(mark) {
+    function showDifference() {
+      const mark=teacherMark(u.member,q);
       delta.textContent=signedDifference(q.awarded_marks,mark);
-      agreement.textContent=mark == null ? '—' : pct({p:1-Math.abs(q.awarded_marks-mark)/q.max_marks});
+      agreement.textContent=questionAccuracy(q,mark);
     }
-    showDifference(teacher);
+    showDifference();
     if (print) {cell.textContent=teacher==null ? 'Unmarked' : teacher;continue;}
-    const input=el('input');input.type='number';input.min='0';input.max=q.max_marks;input.step='any';
-    input.placeholder='—';input.value=teacher ?? '';input.disabled=saving;
-    input.setAttribute('aria-label',tag+' · Question '+q.question_id+' · Teacher mark out of '+q.max_marks);
-    let original=teacher;
-    input.onfocus=()=>{original=teacherMark(u.member,q);};
-    function updateMark(value) {
-      if (value===teacherMark(u.member,q)) return;
-      const key=teacherKey(u.member,q.question_id,q.max_marks), previous=savedTeacherMarks.get(key) ?? null;
-      if (value===previous) changes.delete(key);
-      else changes.set(key,{member:u.member,question:q.question_id,maximum:q.max_marks,previous,value});
-      showDifference(value);
-      $('save').disabled=!changes.size || saving;
-      $('refresh').disabled=changes.size>0 || saving;
+    const input=teacherMarkInput(u.member,q,tag+' · Question '+q.question_id+' · Teacher mark out of '+q.max_marks,()=>{
+      showDifference();
       refreshCharts(runs(step,group));
-      note(online ? 'Teacher mark updated across graders. Save accuracy to Lab to keep it.' : 'Download reviewed HTML to keep your teacher marks.');
-    }
-    input.oninput=()=>{
-      updateMark(input.validity.valid ? (input.value==='' ? null : input.valueAsNumber) : original);
-      if (!input.validity.valid) note('Enter a teacher mark between 0 and '+q.max_marks+'.');
-    };
-    input.onchange=()=>{
-      if (!input.validity.valid) input.value=original ?? '';
-    };
+    });
     cell.append(input);
   }
   wrap.append(grid);
@@ -926,7 +962,7 @@ function snapshot() {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-async function saveCells(cells) {
+async function saveCells(cells, {advanceQuestion=false}={}) {
   if (!cells.length || saving) return;
   saving = true;
   render();
@@ -936,7 +972,16 @@ async function saveCells(cells) {
       questions: cells.filter(c => 'question' in c && !('member' in c)),
       teacher_marks: cells.filter(c => 'member' in c),
     });
-    loadReport(await request(endpoint));
+    if (advanceQuestion && cells.every(c=>'member' in c)) {
+      // The server has accepted these exact edits. Keep the comparison and its frozen model outputs in place.
+      const marks=new Map((data.teacherMarks || []).map(r=>[teacherKey(r.member,r.question,r.maximum),r]));
+      for (const {member,question,maximum,value} of cells) {
+        const key=teacherKey(member,question,maximum);
+        if (value==null) marks.delete(key);
+        else marks.set(key,{member,question,maximum,mark:value});
+      }
+      loadReport({...data,teacherMarks:[...marks.values()]});
+    } else loadReport(await request(endpoint));
     for (const cell of cells) {
       const k = 'member' in cell ? teacherKey(cell.member,cell.question,cell.maximum)
         : JSON.stringify('question' in cell ? [cell.trial,cell.result,'question',cell.question] : [cell.trial, cell.result, cell.criterion]);
@@ -948,7 +993,11 @@ async function saveCells(cells) {
     render();
   }
 }
-$('save').onclick = guard(() => saveCells([...changes.values()]));
+$('save').onclick = guard(() => {
+  const invalid=responseMode && $('responseControls').querySelector('.sharedTeacherMark input:invalid');
+  if (invalid) {invalid.reportValidity(); return;}
+  return saveCells([...changes.values()]);
+});
 $('snapshot').onclick = guard(snapshot);
 $('refresh').onclick = guard(async () => {
   if (changes.size) throw Error('Save your current edits before refreshing.');
